@@ -151,9 +151,61 @@ pub fn build_parts(traced: &Traced, config: &Config) -> Result<Vec<Part>> {
     if !hole_specs.is_empty() {
         validate_hole_containment(&backing_groups, &hole_specs)?;
     }
-    let depth = config.thickness;
+    let slab_count = traced.regions.len();
+    let slab_thickness = if config.mode == Mode::Blend {
+        Some(
+            config
+                .layer_thickness
+                .unwrap_or(config.thickness / slab_count as f64),
+        )
+    } else {
+        None
+    };
+    let depth = match slab_thickness {
+        Some(t) => slab_count as f64 * t,
+        None => config.thickness,
+    };
     let mut parts = Vec::new();
-    if config.mode == Mode::Backed {
+    if config.mode == Mode::Blend {
+        // Optical blend stacking: order the regions front to back (by luma to
+        // suit the lighting, or as listed with --blend-order palette) so rank
+        // 0 is the frontmost slab. Each slab prints the union of its own
+        // region plus every region in front of it (fill-down) and sits one
+        // layer-thickness behind the slab in front of it, so stacked translucent
+        // filament optically mixes the colors the way layered plastic does.
+        let keys: Vec<(Rgb, usize)> = traced
+            .regions
+            .iter()
+            .map(|r| (r.color, r.color_index))
+            .collect();
+        let order = crate::blend_layer_order(&keys, config.blend_order, config.lighting);
+        let t = slab_thickness.expect("blend mode sets slab thickness");
+        for (rank, &ri) in order.iter().enumerate() {
+            let region = &traced.regions[ri];
+            let mut slab_contours: Vec<Contour> = Vec::new();
+            for &in_front in &order[..=rank] {
+                slab_contours.extend(traced.regions[in_front].contours.iter().cloned());
+            }
+            let groups = normalize_groups(&slab_contours);
+            let z0 = (slab_count - 1 - rank) as f64 * t;
+            add_region_parts(
+                &mut parts,
+                region,
+                ri,
+                groups,
+                z0,
+                z0 + t,
+                config.parts,
+                0.0,
+                &[],
+                false,
+                false,
+                None,
+                false,
+                false,
+            )?;
+        }
+    } else if config.mode == Mode::Backed {
         let backing_color = config.backing_color.unwrap_or_else(|| {
             traced
                 .regions
@@ -1107,7 +1159,7 @@ fn extrude_groups_chamfered(
             .collect();
         let cap_indices = triangulate_loops(&layers[0].0)?;
         let cap_boundary_edges = boundary_edges_from_indices(&cap_indices);
-        if cap_boundary_edges.is_empty() {
+        if cap_boundary_edges.is_empty() || boundary_edges_have_pinch(&cap_boundary_edges) {
             return extrude_groups(groups, z0, z1);
         }
         repair_degenerate_cap_across_layers(&mut mesh, &offsets, &cap_indices);
@@ -1427,6 +1479,15 @@ fn boundary_edges_from_indices(indices: &[usize]) -> Vec<(usize, usize)> {
         .collect()
 }
 
+fn boundary_edges_have_pinch(edges: &[(usize, usize)]) -> bool {
+    let mut degrees: HashMap<usize, usize> = HashMap::new();
+    for &(a, b) in edges {
+        *degrees.entry(a).or_default() += 1;
+        *degrees.entry(b).or_default() += 1;
+    }
+    degrees.values().any(|degree| *degree > 2)
+}
+
 fn boundary_edges_form_loops(edges: &[(usize, usize)], loops: &[Contour]) -> bool {
     let mut degrees: HashMap<usize, usize> = HashMap::new();
     for &(a, b) in edges {
@@ -1508,10 +1569,15 @@ fn extrude_groups(groups: &[(Contour, Vec<Contour>)], z0: f64, z1: f64) -> Resul
         // intersection. Build the walls from the boundary edges that the cap
         // triangulation actually retained; using every source contour edge in
         // that case leaves an open shell and makes slicers show z-fighting.
-        let raw_indices: Vec<[usize; 3]> = indices
+        let ear_triangles: Vec<[usize; 3]> = indices
             .chunks_exact(3)
             .map(|tri| [tri[0], tri[1], tri[2]])
             .collect();
+        // Where two triangle fans touch at one vertex the cap is pinched: the
+        // vertex keeps four or more boundary edges and the wall ring would
+        // stack four triangles on a single vertical edge. Duplicating the
+        // vertex per fan gives every copy exactly two boundary edges.
+        let (raw_indices, ext_to_orig) = split_pinched_cap_vertices(&ear_triangles, count);
         let mut cap_edges: HashMap<(usize, usize), (usize, (usize, usize))> = HashMap::new();
         for [a, b, c] in &raw_indices {
             for &(a, b) in &[(a, b), (b, c), (c, a)] {
@@ -1525,25 +1591,24 @@ fn extrude_groups(groups: &[(Contour, Vec<Contour>)], z0: f64, z1: f64) -> Resul
             .filter_map(|(count, directed)| (count == 1).then_some(directed))
             .collect();
         let base = mesh.vertices.len() as u32;
-        for c in &loops {
-            for p in c {
-                mesh.vertices.push(Vertex {
-                    x: p.x,
-                    y: p.y,
-                    z: z0,
-                });
-            }
+        let total = ext_to_orig.len() as u32;
+        let flat_points: Vec<Point> = loops.iter().flatten().copied().collect();
+        for &orig in &ext_to_orig {
+            let p = flat_points[orig];
+            mesh.vertices.push(Vertex {
+                x: p.x,
+                y: p.y,
+                z: z0,
+            });
         }
-        for c in &loops {
-            for p in c {
-                mesh.vertices.push(Vertex {
-                    x: p.x,
-                    y: p.y,
-                    z: z1,
-                });
-            }
+        for &orig in &ext_to_orig {
+            let p = flat_points[orig];
+            mesh.vertices.push(Vertex {
+                x: p.x,
+                y: p.y,
+                z: z1,
+            });
         }
-        let total = count as u32;
         for _ in 0..64 {
             let mut repaired = false;
             for tri in &raw_indices {
@@ -1597,7 +1662,131 @@ fn extrude_groups(groups: &[(Contour, Vec<Contour>)], z0: f64, z1: f64) -> Resul
     Ok(mesh)
 }
 
+/// Splits vertices where two fans of cap triangles touch at a single point.
+/// Returns the remapped triangles in an extended index space plus the mapping
+/// from extended indices back to the original loop points; copies of a pinch
+/// vertex appear as extra extended entries pointing at the same point.
+fn split_pinched_cap_vertices(
+    triangles: &[[usize; 3]],
+    point_count: usize,
+) -> (Vec<[usize; 3]>, Vec<usize>) {
+    let mut edge_counts: HashMap<(usize, usize), usize> = HashMap::new();
+    for tri in triangles {
+        for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            *edge_counts.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+    }
+    let mut boundary_degree = vec![0usize; point_count];
+    for (&(a, b), &count) in &edge_counts {
+        if count == 1 {
+            boundary_degree[a] += 1;
+            boundary_degree[b] += 1;
+        }
+    }
+    let pinch_vertices: Vec<usize> = (0..point_count)
+        .filter(|&v| boundary_degree[v] >= 3)
+        .collect();
+    if pinch_vertices.is_empty() {
+        return (triangles.to_vec(), (0..point_count).collect());
+    }
+
+    let mut incident: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (ti, tri) in triangles.iter().enumerate() {
+        for &v in tri {
+            if boundary_degree[v] >= 3 {
+                incident.entry(v).or_default().push(ti);
+            }
+        }
+    }
+
+    // Triangles sharing an edge through the pinch vertex form one fan; the
+    // fan's root triangle identifies which copy of the vertex it uses.
+    let mut fan_root: HashMap<(usize, usize), usize> = HashMap::new();
+    for &v in &pinch_vertices {
+        let incident_tris = &incident[&v];
+        let mut parent: HashMap<usize, usize> = incident_tris.iter().map(|&ti| (ti, ti)).collect();
+        for i in 0..incident_tris.len() {
+            for j in (i + 1)..incident_tris.len() {
+                let (ti, tj) = (incident_tris[i], incident_tris[j]);
+                if shares_edge_through_vertex(triangles[ti], triangles[tj], v) {
+                    let (ra, rb) = (
+                        find_fan_root(&mut parent, ti),
+                        find_fan_root(&mut parent, tj),
+                    );
+                    if ra != rb {
+                        parent.insert(ra, rb);
+                    }
+                }
+            }
+        }
+        for &ti in incident_tris {
+            fan_root.insert((v, ti), find_fan_root(&mut parent, ti));
+        }
+    }
+
+    let mut ext_to_orig: Vec<usize> = (0..point_count).collect();
+    let mut copy_of: HashMap<(usize, usize), usize> = HashMap::new();
+    for &v in &pinch_vertices {
+        let mut roots: Vec<usize> = fan_root
+            .iter()
+            .filter(|((pinched, _), _)| *pinched == v)
+            .map(|(_, &root)| root)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        roots.sort_unstable();
+        for root in roots {
+            ext_to_orig.push(v);
+            copy_of.insert((v, root), ext_to_orig.len() - 1);
+        }
+    }
+
+    let remapped = triangles
+        .iter()
+        .enumerate()
+        .map(|(ti, tri)| {
+            let mut out = *tri;
+            for slot in out.iter_mut() {
+                let v = *slot;
+                if boundary_degree[v] >= 3 {
+                    let root = fan_root[&(v, ti)];
+                    *slot = copy_of[&(v, root)];
+                }
+            }
+            out
+        })
+        .collect();
+    (remapped, ext_to_orig)
+}
+
+fn shares_edge_through_vertex(a: [usize; 3], b: [usize; 3], v: usize) -> bool {
+    for &(x, y) in &[(a[0], a[1]), (a[1], a[2]), (a[2], a[0])] {
+        let other = if x == v {
+            y
+        } else if y == v {
+            x
+        } else {
+            continue;
+        };
+        if b.contains(&other) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_fan_root(parent: &mut HashMap<usize, usize>, x: usize) -> usize {
+    let root = *parent.get(&x).unwrap_or(&x);
+    if root == x {
+        return x;
+    }
+    let resolved = find_fan_root(parent, root);
+    parent.insert(x, resolved);
+    resolved
+}
+
 const CAP_ASPECT_LIMIT: f64 = 20.0;
+const CAP_REPAIR_PASSES: u8 = 64;
 const CAP_SUBDIVISION_DEPTH: u8 = 4;
 const COLLINEAR_REPAIR_EPSILON: f64 = 1e-6;
 const DEGENERATE_AREA2_THRESHOLD: f64 = 1e-8;
@@ -1636,44 +1825,57 @@ fn repair_degenerate_cap(mesh: &mut Mesh, top: [u32; 3], bottom: [u32; 3]) {
 }
 
 fn repair_degenerate_cap_across_layers(mesh: &mut Mesh, offsets: &[Vec<u32>], indices: &[usize]) {
-    for layer in 0..offsets.len() {
-        for tri in indices.chunks_exact(3) {
-            let flat = [tri[0], tri[1], tri[2]];
-            let vertex_indices = flat.map(|index| vertex_index(&offsets[layer], index));
-            let points = vertex_indices.map(|index| mesh.vertices[index as usize]);
-            if triangle_area2(points[0], points[1], points[2]).abs() > DEGENERATE_AREA2_THRESHOLD {
-                continue;
-            }
-            let distance =
-                |a: Vertex, b: Vertex| ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
-            let mut middle = 0;
-            let mut best = f64::INFINITY;
-            for i in 0..3 {
-                let j = (i + 1) % 3;
-                let k = (i + 2) % 3;
-                let score = (distance(points[i], points[j]) + distance(points[i], points[k])
-                    - distance(points[j], points[k]))
-                .abs();
-                if score < best {
-                    best = score;
-                    middle = i;
+    // Neighbouring degenerate slivers along a straight boundary run move their
+    // middle vertices by the same perpendicular shift; a vertex shared by such
+    // slivers can be translated back onto the line of a triangle an earlier
+    // pass already fixed. Repeat the passes until the cap stays clean.
+    for _ in 0..CAP_REPAIR_PASSES {
+        let mut repaired = false;
+        for layer in 0..offsets.len() {
+            for tri in indices.chunks_exact(3) {
+                let flat = [tri[0], tri[1], tri[2]];
+                let vertex_indices = flat.map(|index| vertex_index(&offsets[layer], index));
+                let points = vertex_indices.map(|index| mesh.vertices[index as usize]);
+                if triangle_area2(points[0], points[1], points[2]).abs()
+                    > DEGENERATE_AREA2_THRESHOLD
+                {
+                    continue;
                 }
+                let distance =
+                    |a: Vertex, b: Vertex| ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
+                let mut middle = 0;
+                let mut best = f64::INFINITY;
+                for i in 0..3 {
+                    let j = (i + 1) % 3;
+                    let k = (i + 2) % 3;
+                    let score = (distance(points[i], points[j]) + distance(points[i], points[k])
+                        - distance(points[j], points[k]))
+                    .abs();
+                    if score < best {
+                        best = score;
+                        middle = i;
+                    }
+                }
+                let j = (middle + 1) % 3;
+                let k = (middle + 2) % 3;
+                let dx = points[k].x - points[j].x;
+                let dy = points[k].y - points[j].y;
+                let length = (dx * dx + dy * dy).sqrt();
+                if length <= 1e-12 {
+                    continue;
+                }
+                let nx = -dy / length * COLLINEAR_REPAIR_EPSILON;
+                let ny = dx / length * COLLINEAR_REPAIR_EPSILON;
+                for layer_offsets in offsets {
+                    let index = vertex_index(layer_offsets, flat[middle]);
+                    mesh.vertices[index as usize].x += nx;
+                    mesh.vertices[index as usize].y += ny;
+                }
+                repaired = true;
             }
-            let j = (middle + 1) % 3;
-            let k = (middle + 2) % 3;
-            let dx = points[k].x - points[j].x;
-            let dy = points[k].y - points[j].y;
-            let length = (dx * dx + dy * dy).sqrt();
-            if length <= 1e-12 {
-                continue;
-            }
-            let nx = -dy / length * COLLINEAR_REPAIR_EPSILON;
-            let ny = dx / length * COLLINEAR_REPAIR_EPSILON;
-            for layer_offsets in offsets {
-                let index = vertex_index(layer_offsets, flat[middle]);
-                mesh.vertices[index as usize].x += nx;
-                mesh.vertices[index as usize].y += ny;
-            }
+        }
+        if !repaired {
+            break;
         }
     }
 }
@@ -1862,6 +2064,65 @@ pub fn validate_parts(parts: &[Part]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_pinched_cap_passes_through_unchanged() {
+        // A square split along one diagonal: every vertex keeps two boundary
+        // edges at most and no copies are needed.
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let (split, ext_to_orig) = split_pinched_cap_vertices(&triangles, 4);
+        assert_eq!(split, triangles);
+        assert_eq!(ext_to_orig, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn pinched_cap_vertices_are_split_per_fan() {
+        // Two triangle fans touching only at vertex 0: a non-manifold cap
+        // where vertex 0 would keep four boundary edges.
+        let triangles = [[0, 1, 2], [0, 3, 4]];
+        let (split, ext_to_orig) = split_pinched_cap_vertices(&triangles, 5);
+        assert_eq!(ext_to_orig.len(), 7);
+        assert_eq!(&ext_to_orig[..5], &[0, 1, 2, 3, 4]);
+        assert_eq!(ext_to_orig[5], 0);
+        assert_eq!(ext_to_orig[6], 0);
+        // Each fan references its own copy of the pinch vertex, and no copy is
+        // used by both fans.
+        assert_ne!(split[0][0], split[1][0]);
+        assert!(split[0][0] >= 5 && split[1][0] >= 5);
+        // After splitting, no vertex keeps more than two boundary edges.
+        let mut degrees: HashMap<usize, usize> = HashMap::new();
+        let mut counts: HashMap<(usize, usize), usize> = HashMap::new();
+        for tri in &split {
+            for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                *counts.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+        for (&(a, b), &count) in &counts {
+            if count == 1 {
+                *degrees.entry(a).or_default() += 1;
+                *degrees.entry(b).or_default() += 1;
+            }
+        }
+        assert!(degrees.values().all(|d| *d <= 2));
+    }
+
+    #[test]
+    fn three_fan_pinch_splits_into_three_copies() {
+        // One vertex shared by three disjoint triangle fans.
+        let triangles = [[0, 1, 2], [0, 3, 4], [0, 5, 6]];
+        let (split, ext_to_orig) = split_pinched_cap_vertices(&triangles, 7);
+        assert_eq!(ext_to_orig.len(), 10);
+        let pinch_copies: Vec<usize> = split.iter().map(|t| t[0]).collect();
+        assert_eq!(
+            pinch_copies.len(),
+            pinch_copies
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        );
+        assert!(pinch_copies.iter().all(|&c| c >= 7));
+    }
+
     fn volume(mesh: &Mesh) -> f64 {
         mesh.triangles
             .iter()
@@ -2139,5 +2400,161 @@ mod tests {
             region_index: 0,
         }])
         .unwrap();
+    }
+
+    fn blend_traced() -> Traced {
+        let square = |x0: f64, x1: f64| -> Contour {
+            vec![
+                Point::new(x0, 0.0),
+                Point::new(x1, 0.0),
+                Point::new(x1, 10.0),
+                Point::new(x0, 10.0),
+            ]
+        };
+        Traced {
+            palette: vec![Rgb(0, 0, 0), Rgb(128, 128, 128), Rgb(255, 255, 255)],
+            regions: vec![
+                Region {
+                    color: Rgb(0, 0, 0),
+                    color_index: 0,
+                    contours: vec![square(0.0, 5.0)],
+                },
+                Region {
+                    color: Rgb(128, 128, 128),
+                    color_index: 1,
+                    contours: vec![square(5.0, 8.0)],
+                },
+                Region {
+                    color: Rgb(255, 255, 255),
+                    color_index: 2,
+                    contours: vec![square(8.0, 10.0)],
+                },
+            ],
+            backing: vec![square(0.0, 10.0)],
+            image_width: 10,
+            image_height: 10,
+            disconnected_pieces: 1,
+        }
+    }
+
+    fn mesh_bounds(part: &Part) -> (f64, f64, f64, f64) {
+        let min_x = part
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| v.x)
+            .fold(f64::INFINITY, f64::min);
+        let max_x = part
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| v.x)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let min_z = part
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| v.z)
+            .fold(f64::INFINITY, f64::min);
+        let max_z = part
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| v.z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        (min_x, max_x, min_z, max_z)
+    }
+
+    #[test]
+    fn back_lit_blend_stacks_slabs_dark_in_front_with_fill_down() {
+        let config = Config {
+            width: Some(20.0),
+            thickness: 3.0,
+            mode: Mode::Blend,
+            lighting: crate::Lighting::Back,
+            upside_down: false,
+            ..Config::default()
+        };
+        let parts = build_parts(&blend_traced(), &config).unwrap();
+        validate_parts(&parts).unwrap();
+        assert_eq!(parts.len(), 3);
+        let black = parts.iter().find(|p| p.color == Rgb(0, 0, 0)).unwrap();
+        let gray = parts
+            .iter()
+            .find(|p| p.color == Rgb(128, 128, 128))
+            .unwrap();
+        let white = parts
+            .iter()
+            .find(|p| p.color == Rgb(255, 255, 255))
+            .unwrap();
+        // The darkest slab is frontmost (highest z) and covers only its own
+        // region; each slab behind it also covers the darker regions in front.
+        let (bx0, bx1, bz0, bz1) = mesh_bounds(black);
+        assert!(bx0.abs() < 1e-9 && (bx1 - 10.0).abs() < 1e-9);
+        assert!((bz0 - 2.0).abs() < 1e-9 && (bz1 - 3.0).abs() < 1e-9);
+        let (gx0, gx1, gz0, gz1) = mesh_bounds(gray);
+        assert!(gx0.abs() < 1e-9 && (gx1 - 16.0).abs() < 1e-9);
+        assert!((gz0 - 1.0).abs() < 1e-9 && (gz1 - 2.0).abs() < 1e-9);
+        let (wx0, wx1, wz0, wz1) = mesh_bounds(white);
+        assert!(wx0.abs() < 1e-9 && (wx1 - 20.0).abs() < 1e-9);
+        assert!(wz0.abs() < 1e-9 && (wz1 - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn front_lit_blend_builds_on_a_dark_base_with_light_in_front() {
+        let mut config = Config {
+            width: Some(20.0),
+            thickness: 3.0,
+            mode: Mode::Blend,
+            upside_down: false,
+            ..Config::default()
+        };
+        let parts = build_parts(&blend_traced(), &config).unwrap();
+        validate_parts(&parts).unwrap();
+        let bounds_of = |parts: &[Part], color: Rgb| {
+            mesh_bounds(parts.iter().find(|p| p.color == color).unwrap())
+        };
+        // Front light: black is the full-size base at the back, and each
+        // lighter slab sits in front covering only the lighter regions.
+        let (bx0, bx1, bz0, bz1) = bounds_of(&parts, Rgb(0, 0, 0));
+        assert!(bx0.abs() < 1e-9 && (bx1 - 20.0).abs() < 1e-9);
+        assert!(bz0.abs() < 1e-9 && (bz1 - 1.0).abs() < 1e-9);
+        let (gx0, gx1, gz0, gz1) = bounds_of(&parts, Rgb(128, 128, 128));
+        assert!((gx0 - 10.0).abs() < 1e-9 && (gx1 - 20.0).abs() < 1e-9);
+        assert!((gz0 - 1.0).abs() < 1e-9 && (gz1 - 2.0).abs() < 1e-9);
+        let (wx0, wx1, wz0, wz1) = bounds_of(&parts, Rgb(255, 255, 255));
+        assert!((wx0 - 16.0).abs() < 1e-9 && (wx1 - 20.0).abs() < 1e-9);
+        assert!((wz0 - 2.0).abs() < 1e-9 && (wz1 - 3.0).abs() < 1e-9);
+
+        // --blend-order palette stacks in listed order, first in front.
+        config.blend_order = crate::BlendOrder::Palette;
+        let parts = build_parts(&blend_traced(), &config).unwrap();
+        let (bx0, bx1, bz0, _) = bounds_of(&parts, Rgb(0, 0, 0));
+        assert!(bx0.abs() < 1e-9 && (bx1 - 10.0).abs() < 1e-9);
+        assert!((bz0 - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn blend_mode_layer_thickness_sets_slab_height() {
+        let config = Config {
+            width: Some(20.0),
+            thickness: 3.0,
+            mode: Mode::Blend,
+            lighting: crate::Lighting::Back,
+            upside_down: false,
+            layer_thickness: Some(0.5),
+            ..Config::default()
+        };
+        let parts = build_parts(&blend_traced(), &config).unwrap();
+        validate_parts(&parts).unwrap();
+        let white = parts
+            .iter()
+            .find(|p| p.color == Rgb(255, 255, 255))
+            .unwrap();
+        let black = parts.iter().find(|p| p.color == Rgb(0, 0, 0)).unwrap();
+        let (_, _, wz0, wz1) = mesh_bounds(white);
+        assert!(wz0.abs() < 1e-9 && (wz1 - 0.5).abs() < 1e-9);
+        let (_, _, bz0, bz1) = mesh_bounds(black);
+        assert!((bz0 - 1.0).abs() < 1e-9 && (bz1 - 1.5).abs() < 1e-9);
     }
 }

@@ -1,8 +1,8 @@
 use anyhow::{anyhow, Result};
 use clap::{ArgAction, Parser, ValueEnum};
 use sign3mf::{
-    color::parse_hex, color::parse_palette, convert_and_write, Config, CountersinkSide, Filter,
-    HolePosition, HoleStyle, Mode, PartsMode, TraceMode,
+    color::parse_hex, color::parse_palette_entries, convert_and_write, BlendOrder, Config,
+    CountersinkSide, Filter, HolePosition, HoleStyle, Lighting, Mode, PartsMode, TraceMode,
 };
 use std::path::PathBuf;
 
@@ -37,9 +37,12 @@ struct Args {
     thickness: f64,
     #[arg(long, help = "Maximum number of artwork colors. Default: 2.")]
     colors: Option<usize>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Explicit filament palette as comma-separated #RRGGBB entries. In blend mode an entry may add its transmission distance in mm (#RRGGBB:TD) for the preview."
+    )]
     palette: Option<String>,
-    #[arg(long, value_enum, default_value_t=ModeArg::Backed, help = "Geometry mode: backed uses a backing layer plus a colored face; full-depth extrudes each color through the full thickness.")]
+    #[arg(long, value_enum, default_value_t=ModeArg::Backed, help = "Geometry mode: backed uses a backing layer plus a colored face; full-depth extrudes each color through the full thickness; blend stacks one translucent slab per color, darkest in front, so layered filament optically mixes the colors.")]
     mode: ModeArg,
     #[arg(long, value_enum, default_value_t = OrientationArg::UpsideDown, help = "Print orientation: upside-down rotates 180° around Y, putting the colored face against the build plate. Default: upside-down.")]
     orientation: OrientationArg,
@@ -49,6 +52,21 @@ struct Args {
         help = "Colored face depth in millimetres (mm) for backed mode."
     )]
     face_depth: f64,
+    #[arg(
+        long,
+        help = "Per-slab thickness in millimetres (mm) for blend mode. Default: --thickness divided by the number of colors."
+    )]
+    layer_thickness: Option<f64>,
+    #[arg(long, value_enum, default_value_t = LightingArg::Front, help = "How the blend-mode sign will be lit. front (ambient/front light) builds on the darkest colour at the back with lighter slabs in front; back (light behind the sign) puts the darkest slab in front. Also selects the preview model.")]
+    lighting: LightingArg,
+    #[arg(long, value_enum, default_value_t = BlendOrderArg::Auto, help = "Blend-mode slab order: auto orders by luminance to suit --lighting; palette stacks the --palette colours in the listed order, first in front.")]
+    blend_order: BlendOrderArg,
+    #[arg(
+        long,
+        default_value_t = 1.0,
+        help = "Default filament transmission distance in mm for the blend-mode front-lit preview: the thickness at which a filament hides what is behind it. Override per colour with --palette #RRGGBB:TD."
+    )]
+    transmission_distance: f64,
     #[arg(
         long,
         default_value_t = 0.0,
@@ -153,7 +171,10 @@ struct Args {
     parts: PartsArg,
     #[arg(long)]
     svg_out: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Write a preview PNG of the processed artwork. In blend mode this instead simulates how the stacked slabs look under --lighting."
+    )]
     preview_out: Option<PathBuf>,
     #[arg(long)]
     force: bool,
@@ -163,6 +184,17 @@ struct Args {
 enum ModeArg {
     FullDepth,
     Backed,
+    Blend,
+}
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum LightingArg {
+    Front,
+    Back,
+}
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BlendOrderArg {
+    Auto,
+    Palette,
 }
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum OrientationArg {
@@ -213,6 +245,11 @@ fn main() -> Result<()> {
     if args.colors.is_some() && args.palette.is_some() {
         return Err(anyhow!("--palette conflicts with --colors"));
     }
+    let palette_entries = args
+        .palette
+        .as_deref()
+        .map(parse_palette_entries)
+        .transpose()?;
     let config = Config {
         input: args.input,
         output: args.output,
@@ -220,13 +257,30 @@ fn main() -> Result<()> {
         height: args.height,
         thickness: args.thickness,
         colors: args.colors.unwrap_or(2),
-        palette: args.palette.as_deref().map(parse_palette).transpose()?,
+        palette: palette_entries
+            .as_ref()
+            .map(|entries| entries.iter().map(|(color, _)| *color).collect()),
+        palette_transmission: palette_entries
+            .as_ref()
+            .map(|entries| entries.iter().map(|(_, td)| *td).collect())
+            .unwrap_or_default(),
         mode: match args.mode {
             ModeArg::FullDepth => Mode::FullDepth,
             ModeArg::Backed => Mode::Backed,
+            ModeArg::Blend => Mode::Blend,
         },
         upside_down: matches!(args.orientation, OrientationArg::UpsideDown),
         face_depth: args.face_depth,
+        layer_thickness: args.layer_thickness,
+        lighting: match args.lighting {
+            LightingArg::Front => Lighting::Front,
+            LightingArg::Back => Lighting::Back,
+        },
+        blend_order: match args.blend_order {
+            BlendOrderArg::Auto => BlendOrder::Auto,
+            BlendOrderArg::Palette => BlendOrder::Palette,
+        },
+        transmission_distance: args.transmission_distance,
         corner_radius: args.corner_radius,
         chamfer: args.chamfer,
         hole_style: match args.hole_style {

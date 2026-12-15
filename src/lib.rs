@@ -28,6 +28,51 @@ pub use trace::{Region, TraceMode};
 pub enum Mode {
     FullDepth,
     Backed,
+    Blend,
+}
+
+/// Front-to-back order of the blend-mode slabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlendOrder {
+    /// Ordered by luminance to suit the lighting: front light puts the
+    /// lightest colour in front and the darkest at the back as the base;
+    /// back light puts the darkest colour in front.
+    Auto,
+    /// The order the colours are listed in `--palette`, first in front.
+    Palette,
+}
+
+/// How the finished blend-mode sign is lit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lighting {
+    /// Ambient or front light reflecting back through the slab stack.
+    Front,
+    /// A light source behind the sign shining through every slab.
+    Back,
+}
+
+/// Returns indices into `colors` (colour, palette index) ordered front to
+/// back for blend mode. The mesh and the preview both use this so the
+/// simulated stack always matches the printed one.
+pub fn blend_layer_order(
+    colors: &[(Rgb, usize)],
+    order: BlendOrder,
+    lighting: Lighting,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..colors.len()).collect();
+    indices.sort_by(|&a, &b| {
+        let (ca, ia) = colors[a];
+        let (cb, ib) = colors[b];
+        let by_luma = match lighting {
+            Lighting::Front => cb.luminance().total_cmp(&ca.luminance()),
+            Lighting::Back => ca.luminance().total_cmp(&cb.luminance()),
+        };
+        match order {
+            BlendOrder::Auto => by_luma.then(ia.cmp(&ib)),
+            BlendOrder::Palette => ia.cmp(&ib),
+        }
+    });
+    indices
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +114,13 @@ pub struct Config {
     pub mode: Mode,
     pub upside_down: bool,
     pub face_depth: f64,
+    pub layer_thickness: Option<f64>,
+    pub blend_order: BlendOrder,
+    pub lighting: Lighting,
+    /// Default filament transmission distance in mm for the blend preview.
+    pub transmission_distance: f64,
+    /// Per-palette-entry transmission distances from `--palette #RRGGBB:TD`.
+    pub palette_transmission: Vec<Option<f64>>,
     pub corner_radius: f64,
     pub chamfer: f64,
     pub hole_style: HoleStyle,
@@ -109,6 +161,11 @@ impl Default for Config {
             mode: Mode::Backed,
             upside_down: true,
             face_depth: 1.0,
+            layer_thickness: None,
+            blend_order: BlendOrder::Auto,
+            lighting: Lighting::Front,
+            transmission_distance: 1.0,
+            palette_transmission: Vec::new(),
             corner_radius: 0.0,
             chamfer: 0.0,
             hole_style: HoleStyle::Round,
@@ -209,8 +266,13 @@ pub fn convert_and_write(config: &Config) -> Result<ConversionReport> {
         svg::write_svg(path, &result.parts).context("writing SVG output")?;
     }
     if let Some(path) = &config.preview_out {
-        preprocess::write_preview(path, &result.prepared, &result.parts)
-            .context("writing preview")?;
+        if config.mode == Mode::Blend {
+            preprocess::write_blend_preview(path, &result.prepared, config)
+                .context("writing blend preview")?;
+        } else {
+            preprocess::write_preview(path, &result.prepared, &result.parts)
+                .context("writing preview")?;
+        }
     }
     Ok(result.report)
 }
@@ -247,8 +309,24 @@ fn validate_config(c: &Config) -> Result<()> {
             "--face-depth must be greater than zero and smaller than --thickness in backed mode"
         ));
     }
-    if c.mode == Mode::FullDepth && c.backing_color.is_some() {
+    if c.mode != Mode::Backed && c.backing_color.is_some() {
         return Err(anyhow!("--backing-color is only valid with --mode backed"));
+    }
+    if c.mode == Mode::Blend && c.hole_style == HoleStyle::Countersunk {
+        return Err(anyhow!(
+            "countersunk holes are not supported in blend mode; use round holes"
+        ));
+    }
+    if let Some(layer_thickness) = c.layer_thickness {
+        if !layer_thickness.is_finite() || layer_thickness <= 0.0 {
+            return Err(anyhow!("--layer-thickness must be positive"));
+        }
+    }
+    if !c.transmission_distance.is_finite() || c.transmission_distance <= 0.0 {
+        return Err(anyhow!("--transmission-distance must be positive"));
+    }
+    if c.blend_order == BlendOrder::Palette && c.palette.is_none() {
+        return Err(anyhow!("--blend-order palette needs an explicit --palette"));
     }
     if !c.corner_radius.is_finite() || c.corner_radius < 0.0 {
         return Err(anyhow!("--corner-radius must be non-negative"));
@@ -288,7 +366,7 @@ fn validate_config(c: &Config) -> Result<()> {
         let selected_depth = match (c.mode, c.countersink_side) {
             (Mode::Backed, CountersinkSide::Back) => c.thickness - c.face_depth,
             (Mode::Backed, CountersinkSide::Front) => c.face_depth,
-            (Mode::FullDepth, _) => c.thickness,
+            (Mode::FullDepth, _) | (Mode::Blend, _) => c.thickness,
         };
         if !depth.is_finite() || depth <= 0.0 || depth > selected_depth + 1e-9 {
             return Err(anyhow!(
@@ -376,5 +454,33 @@ mod tests {
         config.hole_inset = 3.6;
         let error = validate_config(&config).unwrap_err().to_string();
         assert!(error.contains("countersink opening radius"));
+    }
+
+    #[test]
+    fn blend_mode_rules() {
+        let mut config = Config {
+            input: PathBuf::from("."),
+            output: PathBuf::from("test.3mf"),
+            width: Some(100.0),
+            mode: Mode::Blend,
+            ..Config::default()
+        };
+        assert!(validate_config(&config).is_ok());
+
+        config.backing_color = Some(Rgb(255, 255, 255));
+        let error = validate_config(&config).unwrap_err().to_string();
+        assert!(error.contains("--backing-color"));
+        config.backing_color = None;
+
+        config.hole_style = HoleStyle::Countersunk;
+        config.holes = vec![HolePosition::CenterTop];
+        let error = validate_config(&config).unwrap_err().to_string();
+        assert!(error.contains("blend mode"));
+        config.hole_style = HoleStyle::Round;
+        config.holes.clear();
+
+        config.layer_thickness = Some(0.0);
+        let error = validate_config(&config).unwrap_err().to_string();
+        assert!(error.contains("--layer-thickness"));
     }
 }

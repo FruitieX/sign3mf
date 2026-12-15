@@ -29,8 +29,23 @@ right-side-up` to keep the face on top of the build plate.
 `--mode full-depth` gives every
 colour the full requested thickness. `--mode backed` creates a separately
 named backing from the visible artwork and puts each colour in the remaining
-face depth in mm. `--parts color` groups disconnected shells of one colour into one
-mesh; `--parts region` creates one part per disconnected region.
+face depth in mm. `--mode blend` stacks one translucent slab per colour: each
+slab prints its own colour region plus every region in front of it, so the
+layered filament optically mixes the colours. `--lighting` says how the sign
+will be lit and picks the stacking order: `front` (default, ambient or front
+light) builds on the darkest colour as a full-size base at the back with
+lighter slabs in front; `back` (light behind the sign) puts the darkest slab in
+front. `--blend-order palette` instead stacks the `--palette` colours in the
+order listed, first in front. Slab height comes from `--layer-thickness` in mm
+and defaults to the total thickness divided by the number of colours; chamfers
+and countersunk holes are not available in blend mode. In blend mode
+`--preview-out` simulates the stack under `--lighting` instead of writing the
+flat quantised artwork. The front-lit preview needs each filament's
+transmission distance (the thickness in mm at which it hides what is behind
+it): set a default with `--transmission-distance` (1.0 mm) and per colour with
+`--palette '#000000:0.5,#FFFFFF:2.5'`. `--parts color` groups
+disconnected shells of one colour into one mesh; `--parts region` creates one
+part per disconnected region.
 
 Use `--corner-radius` to fillet the outside sign outline in the XY plane; it is
 disabled at `0` and the value is a radius in mm. Use `--chamfer` to bevel the
