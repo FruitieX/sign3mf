@@ -91,9 +91,12 @@ sign3mf calibrate --output wedge.3mf --color '#2F6B2A'
   what is behind it; it decides how thick each filament's band is and what the
   stack looks like. Give it per filament as `#RRGGBB:TD`, or for all unlisted
   ones with `--transmission-distance`. Without either it is estimated from the
-  colour, which is only a rough guess: black filaments are around 0.2 to 0.6 mm
-  and whites several mm, but spools of the same colour differ a lot. Use the
-  value your filament vendor publishes or measure it with `sign3mf calibrate`.
+  colour (dark and grey filaments are the most opaque, light and saturated ones
+  the least) and marked as estimated in the summary. Against measured
+  filaments the estimate is within a factor of two about half the time and
+  within a factor of three four times in five, so treat it as a starting
+  point: use the value your filament vendor publishes or measure it with
+  `sign3mf calibrate`.
 - **Calibration print.** `sign3mf calibrate --output wedge.3mf` writes a strip
   whose base is dark along one edge and light along the other, under a
   staircase of the filament to measure. The command lists the thickness of

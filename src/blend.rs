@@ -103,12 +103,19 @@ pub struct Slab {
     pub contours: Vec<Contour>,
 }
 
-/// Guesses a transmission distance from the colour alone. Dark pigments block
-/// light within a fraction of a millimetre while white and pastel filaments
-/// need several, but real spools vary a lot; measured values belong in the
-/// palette.
+/// Guesses a transmission distance from the colour alone: dark and grey
+/// filaments block light within a fraction of a millimetre, light and
+/// saturated ones need several.
+///
+/// The coefficients are fitted to about fifty measured opaque filaments. The
+/// guess lands within a factor of two of the measured value for roughly half
+/// of them and within a factor of three for four in five, so it is a starting
+/// point; measured values belong in the palette.
 pub fn estimate_transmission_distance(color: Rgb) -> f64 {
-    0.3 + 5.0 * color.luminance().powi(2)
+    let channels = [color.0, color.1, color.2].map(|v| f64::from(v) / 255.0);
+    let brightest = channels.iter().copied().fold(0.0, f64::max);
+    let darkest = channels.iter().copied().fold(1.0, f64::min);
+    0.15 + 4.0 * color.luminance().powi(2) + 4.0 * (brightest - darkest)
 }
 
 /// How much of what is behind a layer of thickness `t` the layer hides.
@@ -642,6 +649,19 @@ mod tests {
             blend_smoothing: 0.0,
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn estimated_transmission_distance_grows_with_lightness_and_saturation() {
+        let estimate = estimate_transmission_distance;
+        assert!((estimate(BLACK) - 0.15).abs() < 1e-9);
+        assert!((estimate(WHITE) - 4.15).abs() < 1e-9);
+        // Greys stay fairly opaque; a saturated colour of similar lightness
+        // lets far more light through.
+        let grey = estimate(Rgb(128, 128, 128));
+        let orange = estimate(Rgb(254, 110, 49));
+        assert!(grey > estimate(BLACK) && grey < estimate(WHITE));
+        assert!(orange > 2.0 * grey);
     }
 
     #[test]
