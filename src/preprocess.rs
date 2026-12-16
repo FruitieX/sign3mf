@@ -6,7 +6,7 @@ use image::ImageDecoder;
 use image::{DynamicImage, ImageBuffer, ImageReader, Rgba, RgbaImage};
 
 use crate::color::Rgb;
-use crate::{Config, Lighting};
+use crate::{Config, Mode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
@@ -64,10 +64,12 @@ pub fn load_and_prepare(config: &Config) -> Result<PreparedImage> {
         }
     }
     let (w, h) = rgba.dimensions();
+    let tonal = (config.mode == Mode::Blend && config.palette.is_none())
+        .then(|| tonal_palette(&rgba, config.alpha_threshold, config.colors));
     let (palette, pixels) = quantize(
         &rgba,
         config.alpha_threshold,
-        config.palette.as_deref(),
+        tonal.as_deref().or(config.palette.as_deref()),
         config.colors,
     );
     if pixels.iter().all(Option::is_none) {
@@ -296,6 +298,41 @@ fn sample_opaque_pixels(image: &RgbaImage, alpha: u8, limit: usize) -> Vec<Rgb> 
     samples
 }
 
+/// Picks up to `count` colours spread along the artwork's dark-to-light
+/// range, each the average of the pixels around one luminance percentile.
+/// Blend mode stacks its filaments along exactly such a ramp, so these are
+/// the filament colours that can reproduce the most of the artwork.
+fn tonal_palette(image: &RgbaImage, alpha: u8, count: usize) -> Vec<Rgb> {
+    let mut samples = sample_opaque_pixels(image, alpha, 200_000);
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    samples.sort_by(|a, b| a.luminance().total_cmp(&b.luminance()).then(a.cmp(b)));
+    let n = samples.len();
+    let mut palette: Vec<Rgb> = Vec::new();
+    for k in 0..count {
+        // Stay just inside the extremes so a few outlier pixels do not set
+        // the darkest and lightest filament.
+        let percentile = if count == 1 {
+            0.5
+        } else {
+            0.02 + 0.96 * k as f64 / (count - 1) as f64
+        };
+        let centre = (percentile * (n - 1) as f64).round() as usize;
+        let half = (n / 50).max(1);
+        let window = &samples[centre.saturating_sub(half)..(centre + half + 1).min(n)];
+        let mean = |pick: fn(&Rgb) -> u8| {
+            (window.iter().map(|c| u64::from(pick(c))).sum::<u64>() as f64 / window.len() as f64)
+                .round() as u8
+        };
+        let color = Rgb(mean(|c| c.0), mean(|c| c.1), mean(|c| c.2));
+        if palette.iter().all(|chosen| chosen.distance(color) >= 24) {
+            palette.push(color);
+        }
+    }
+    palette
+}
+
 /// Splits `samples` with median cut into at most `target` buckets, splitting
 /// the widest (count × channel-spread) bucket at its median each round.
 /// Returns bucket averages ordered by descending population.
@@ -389,77 +426,6 @@ pub fn write_preview(
     Ok(())
 }
 
-/// Renders what a viewer would see looking at the stacked blend-mode slabs.
-///
-/// Each pixel is covered by its own slab plus every slab behind it
-/// (fill-down), so its colour comes from that whole stack:
-///
-/// - `Lighting::Front` (ambient or front light): each slab is treated as a
-///   partly opaque layer whose opacity is its thickness divided by the
-///   filament's transmission distance (the thickness at which it hides what
-///   is behind it), composited back to front over a white wall.
-/// - `Lighting::Back`: light from behind passes through every slab in the
-///   stack, so their per-channel transmissivities multiply.
-pub fn blend_preview_image(prepared: &PreparedImage, config: &Config) -> RgbaImage {
-    let mut used: Vec<(Rgb, usize)> = Vec::new();
-    let mut transmission: HashMap<Rgb, f64> = HashMap::new();
-    for c in prepared.pixels.iter().flatten() {
-        if !used.iter().any(|(u, _)| u == c) {
-            let index = prepared.palette.iter().position(|q| q == c).unwrap_or(0);
-            used.push((*c, index));
-            let td = config
-                .palette_transmission
-                .get(index)
-                .copied()
-                .flatten()
-                .unwrap_or(config.transmission_distance);
-            transmission.insert(*c, td);
-        }
-    }
-    let order: Vec<Rgb> = crate::blend_layer_order(&used, config.blend_order, config.lighting)
-        .into_iter()
-        .map(|i| used[i].0)
-        .collect();
-    let rank: HashMap<Rgb, usize> = order.iter().copied().zip(0..).collect();
-    let slab = config
-        .layer_thickness
-        .unwrap_or(config.thickness / order.len().max(1) as f64);
-    // seen[k] is the colour of a pixel whose frontmost slab has rank k, i.e.
-    // the result of looking through slabs k..=last; seen[last + 1] is the
-    // white wall (front light) or white light source (back light).
-    let mut seen = vec![[1.0_f64; 3]; order.len() + 1];
-    for k in (0..order.len()).rev() {
-        let c = order[k];
-        let filament = [c.0, c.1, c.2].map(|v| f64::from(v) / 255.0);
-        let behind = seen[k + 1];
-        let opacity = (slab / transmission[&c]).clamp(0.0, 1.0);
-        seen[k] = std::array::from_fn(|ch| match config.lighting {
-            Lighting::Front => opacity * filament[ch] + (1.0 - opacity) * behind[ch],
-            Lighting::Back => filament[ch] * behind[ch],
-        });
-    }
-    let mut image = ImageBuffer::new(prepared.width, prepared.height);
-    for (i, slot) in prepared.pixels.iter().enumerate() {
-        let Some(c) = slot else { continue };
-        let Some(&k) = rank.get(c) else { continue };
-        let [r, g, b] = seen[k].map(|v| (255.0 * v).round().clamp(0.0, 255.0) as u8);
-        image.put_pixel(
-            (i % prepared.width as usize) as u32,
-            (i / prepared.width as usize) as u32,
-            Rgba([r, g, b, 255]),
-        );
-    }
-    image
-}
-
-pub fn write_blend_preview(path: &Path, prepared: &PreparedImage, config: &Config) -> Result<()> {
-    let image = blend_preview_image(prepared, config);
-    image
-        .save(path)
-        .with_context(|| format!("saving blend preview {}", path.display()))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,72 +495,36 @@ mod tests {
         assert_eq!(clusters[1], (Rgb(200, 200, 200), 100));
     }
 
-    fn two_color_prepared(red: Rgb, yellow: Rgb) -> PreparedImage {
-        PreparedImage {
-            width: 3,
-            height: 1,
-            pixels: vec![Some(red), Some(yellow), None],
-            rgba: ImageBuffer::from_pixel(3, 1, Rgba([0, 0, 0, 0])),
-            palette: vec![red, yellow],
+    #[test]
+    fn tonal_palette_follows_the_dark_to_light_range() {
+        // Dark green fading to pale yellow.
+        let mut image = RgbaImage::new(200, 1);
+        for x in 0..200u32 {
+            let t = x as f64 / 199.0;
+            let mix = |a: f64, b: f64| (a + (b - a) * t).round() as u8;
+            image.put_pixel(
+                x,
+                0,
+                Rgba([mix(10.0, 240.0), mix(40.0, 240.0), mix(10.0, 180.0), 255]),
+            );
         }
-    }
+        let palette = tonal_palette(&image, 128, 4);
+        assert_eq!(palette.len(), 4);
+        assert!(palette
+            .windows(2)
+            .all(|w| w[0].luminance() < w[1].luminance()));
+        assert!(palette[0].distance(Rgb(10, 40, 10)) < 16);
+        assert!(palette[3].distance(Rgb(240, 240, 180)) < 16);
 
-    #[test]
-    fn back_lit_blend_preview_multiplies_covering_slabs() {
-        let red = Rgb(200, 30, 30);
-        let yellow = Rgb(250, 230, 60);
-        let config = Config {
-            mode: crate::Mode::Blend,
-            lighting: Lighting::Back,
-            ..Config::default()
-        };
-        let image = blend_preview_image(&two_color_prepared(red, yellow), &config);
-        // Red is darker, so it ranks in front: the red pixel is covered by the
-        // red and the yellow slab, the yellow pixel only by its own slab, and
-        // transparent pixels stay transparent.
-        assert_eq!(image.get_pixel(0, 0), &Rgba([196, 27, 7, 255]));
-        assert_eq!(image.get_pixel(1, 0), &Rgba([250, 230, 60, 255]));
-        assert_eq!(image.get_pixel(2, 0), &Rgba([0, 0, 0, 0]));
-    }
-
-    #[test]
-    fn front_lit_blend_preview_mixes_by_transmission_distance() {
-        let black = Rgb(0, 0, 0);
-        let white = Rgb(255, 255, 255);
-        // Two 0.5 mm slabs of filament that turns opaque at 1 mm: each slab
-        // is half opaque. Front light stacks white in front of the black base.
-        let mut config = Config {
-            mode: crate::Mode::Blend,
-            thickness: 1.0,
-            transmission_distance: 1.0,
-            ..Config::default()
-        };
-        let image = blend_preview_image(&two_color_prepared(black, white), &config);
-        // The black base alone over the white wall reads as mid grey; white
-        // in front of it lifts that to light grey.
-        assert_eq!(image.get_pixel(0, 0), &Rgba([128, 128, 128, 255]));
-        assert_eq!(image.get_pixel(1, 0), &Rgba([191, 191, 191, 255]));
-
-        // Slabs at least as thick as the transmission distance hide
-        // everything behind them, matching the flat quantised colours.
-        config.transmission_distance = 0.4;
-        let image = blend_preview_image(&two_color_prepared(black, white), &config);
-        assert_eq!(image.get_pixel(0, 0), &Rgba([0, 0, 0, 255]));
-        assert_eq!(image.get_pixel(1, 0), &Rgba([255, 255, 255, 255]));
-
-        // A per-colour transmission distance overrides the default: an
-        // opaque black base turns the white pixel mid grey.
-        config.transmission_distance = 1.0;
-        config.palette_transmission = vec![Some(0.5), None];
-        let image = blend_preview_image(&two_color_prepared(black, white), &config);
-        assert_eq!(image.get_pixel(0, 0), &Rgba([0, 0, 0, 255]));
-        assert_eq!(image.get_pixel(1, 0), &Rgba([128, 128, 128, 255]));
-
-        // Palette order puts the first listed colour (black) in front.
-        config.palette_transmission.clear();
-        config.blend_order = crate::BlendOrder::Palette;
-        let image = blend_preview_image(&two_color_prepared(black, white), &config);
-        assert_eq!(image.get_pixel(0, 0), &Rgba([128, 128, 128, 255]));
-        assert_eq!(image.get_pixel(1, 0), &Rgba([255, 255, 255, 255]));
+        // Flat two-colour artwork yields just those two colours.
+        let mut flat = RgbaImage::new(100, 1);
+        for x in 0..100 {
+            let v = if x < 50 { 0 } else { 255 };
+            flat.put_pixel(x, 0, Rgba([v, v, v, 255]));
+        }
+        assert_eq!(
+            tonal_palette(&flat, 128, 4),
+            vec![Rgb(0, 0, 0), Rgb(255, 255, 255)]
+        );
     }
 }

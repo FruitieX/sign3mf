@@ -28,11 +28,25 @@ pub struct Traced {
     pub image_width: u32,
     pub image_height: u32,
     pub disconnected_pieces: usize,
+    /// Blend mode: the base and the layers stacked on it, replacing `regions`.
+    pub blend: Option<BlendTraced>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlendTraced {
+    /// Filament colours bottom to top; `slabs` index into this.
+    pub colors: Vec<Rgb>,
+    pub base_thickness: f64,
+    pub slabs: Vec<crate::blend::Slab>,
 }
 
 type Key = (i32, i32);
 
-pub fn trace(image: &mut PreparedImage, config: &Config) -> Result<Traced> {
+pub fn trace(
+    image: &mut PreparedImage,
+    config: &Config,
+    blend: Option<&crate::blend::BlendPlan>,
+) -> Result<Traced> {
     if image.width == 0 || image.height == 0 {
         return Err(anyhow!("image has no pixels"));
     }
@@ -48,7 +62,10 @@ pub fn trace(image: &mut PreparedImage, config: &Config) -> Result<Traced> {
         TraceMode::Spline => config.simplify,
     };
     let mut regions = Vec::new();
-    for (ci, &color) in image.palette.iter().enumerate() {
+    // Blend mode prints layers of the whole sign rather than one region per
+    // colour.
+    let region_colors: &[Rgb] = if blend.is_some() { &[] } else { &image.palette };
+    for (ci, &color) in region_colors.iter().enumerate() {
         let contours = trace_mask(
             image.width,
             image.height,
@@ -63,7 +80,7 @@ pub fn trace(image: &mut PreparedImage, config: &Config) -> Result<Traced> {
             });
         }
     }
-    if regions.is_empty() {
+    if regions.is_empty() && blend.is_none() {
         return Err(anyhow!("no opaque artwork to trace"));
     }
     let backing = trace_mask(
@@ -73,8 +90,24 @@ pub fn trace(image: &mut PreparedImage, config: &Config) -> Result<Traced> {
         trace_tolerance,
     );
     let disconnected_pieces = backing.iter().filter(|c| signed_area(c) < 0.0).count();
-    if config.mode == Mode::Backed && backing.is_empty() {
+    if config.mode != Mode::FullDepth && backing.is_empty() {
         return Err(anyhow!("backing union is empty"));
+    }
+    if let Some(plan) = blend {
+        let colors: Vec<Rgb> = plan.bands.iter().map(|b| b.filament.color).collect();
+        return Ok(Traced {
+            palette: colors.clone(),
+            regions,
+            backing,
+            image_width: image.width,
+            image_height: image.height,
+            disconnected_pieces,
+            blend: Some(BlendTraced {
+                colors,
+                base_thickness: plan.bands[0].z1,
+                slabs: crate::blend::trace_slabs_for_config(plan, image, config),
+            }),
+        });
     }
     let used: std::collections::HashSet<Rgb> = regions.iter().map(|r| r.color).collect();
     let palette = image
@@ -90,6 +123,7 @@ pub fn trace(image: &mut PreparedImage, config: &Config) -> Result<Traced> {
         image_width: image.width,
         image_height: image.height,
         disconnected_pieces,
+        blend: None,
     })
 }
 
@@ -153,7 +187,12 @@ fn cleanup_speckles(image: &mut PreparedImage, config: &Config, limit: f64) {
     }
 }
 
-fn trace_mask<F: Fn(u32, u32) -> bool>(w: u32, h: u32, inside: F, simplify: f64) -> Vec<Contour> {
+pub(crate) fn trace_mask<F: Fn(u32, u32) -> bool>(
+    w: u32,
+    h: u32,
+    inside: F,
+    simplify: f64,
+) -> Vec<Contour> {
     let mut outgoing: HashMap<Key, Vec<Key>> = HashMap::new();
     for y in 0..h {
         for x in 0..w {
@@ -185,6 +224,9 @@ fn trace_mask<F: Fn(u32, u32) -> bool>(w: u32, h: u32, inside: F, simplify: f64)
             edges.push((s, e));
         }
     }
+    // Hash order would otherwise leak into where each contour starts and so
+    // into the vertex order of the output file.
+    edges.sort_unstable();
     let mut by_start: HashMap<Key, Vec<usize>> = HashMap::new();
     for (i, (s, _)) in edges.iter().enumerate() {
         by_start.entry(*s).or_default().push(i);

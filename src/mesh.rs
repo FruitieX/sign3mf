@@ -151,59 +151,36 @@ pub fn build_parts(traced: &Traced, config: &Config) -> Result<Vec<Part>> {
     if !hole_specs.is_empty() {
         validate_hole_containment(&backing_groups, &hole_specs)?;
     }
-    let slab_count = traced.regions.len();
-    let slab_thickness = if config.mode == Mode::Blend {
-        Some(
-            config
-                .layer_thickness
-                .unwrap_or(config.thickness / slab_count as f64),
-        )
-    } else {
-        None
-    };
-    let depth = match slab_thickness {
-        Some(t) => slab_count as f64 * t,
-        None => config.thickness,
-    };
+    let depth = config.thickness;
     let mut parts = Vec::new();
-    if config.mode == Mode::Blend {
-        // Optical blend stacking: order the regions front to back (by luma to
-        // suit the lighting, or as listed with --blend-order palette) so rank
-        // 0 is the frontmost slab. Each slab prints the union of its own
-        // region plus every region in front of it (fill-down) and sits one
-        // layer-thickness behind the slab in front of it, so stacked translucent
-        // filament optically mixes the colors the way layered plastic does.
-        let keys: Vec<(Rgb, usize)> = traced
-            .regions
-            .iter()
-            .map(|r| (r.color, r.color_index))
-            .collect();
-        let order = crate::blend_layer_order(&keys, config.blend_order, config.lighting);
-        let t = slab_thickness.expect("blend mode sets slab thickness");
-        for (rank, &ri) in order.iter().enumerate() {
-            let region = &traced.regions[ri];
-            let mut slab_contours: Vec<Contour> = Vec::new();
-            for &in_front in &order[..=rank] {
-                slab_contours.extend(traced.regions[in_front].contours.iter().cloned());
+    if let Some(blend) = &traced.blend {
+        // Layered relief: a solid base in the first filament, then every
+        // further filament as a stack of thin slabs. The slabs of one filament
+        // are separate closed shells in one part, so the slicer sees one
+        // object per filament and every colour change falls on a layer.
+        let filament_part = |band: usize, mesh: Mesh| Part {
+            name: format!("filament_{:02}_{}", band + 1, blend.colors[band].hex()),
+            color: blend.colors[band],
+            mesh,
+            is_backing: band == 0,
+            region_index: band,
+        };
+        let base_groups = subtract_holes(backing_groups.clone(), &hole_paths);
+        parts.push(filament_part(
+            0,
+            extrude_groups(&base_groups, 0.0, blend.base_thickness)?,
+        ));
+        for band in 1..blend.colors.len() {
+            let mut mesh = Mesh::default();
+            for slab in blend.slabs.iter().filter(|slab| slab.band == band) {
+                let groups = normalize_groups(&slab.contours);
+                if !groups.is_empty() {
+                    append_mesh(&mut mesh, extrude_groups(&groups, slab.z0, slab.z1)?);
+                }
             }
-            let groups = normalize_groups(&slab_contours);
-            let z0 = (slab_count - 1 - rank) as f64 * t;
-            add_region_parts(
-                &mut parts,
-                region,
-                ri,
-                groups,
-                z0,
-                z0 + t,
-                config.parts,
-                0.0,
-                &[],
-                false,
-                false,
-                None,
-                false,
-                false,
-            )?;
+            if !mesh.triangles.is_empty() {
+                parts.push(filament_part(band, mesh));
+            }
         }
     } else if config.mode == Mode::Backed {
         let backing_color = config.backing_color.unwrap_or_else(|| {
@@ -1473,10 +1450,13 @@ fn boundary_edges_from_indices(indices: &[usize]) -> Vec<(usize, usize)> {
             entry.0 += 1;
         }
     }
-    edges
+    let mut boundary: Vec<(usize, usize)> = edges
         .into_values()
         .filter_map(|(count, directed)| (count == 1).then_some(directed))
-        .collect()
+        .collect();
+    // Hash order must not decide the triangle order of the output file.
+    boundary.sort_unstable();
+    boundary
 }
 
 fn boundary_edges_have_pinch(edges: &[(usize, usize)]) -> bool {
@@ -1586,10 +1566,11 @@ fn extrude_groups(groups: &[(Contour, Vec<Contour>)], z0: f64, z1: f64) -> Resul
                 entry.0 += 1;
             }
         }
-        let boundary_edges: Vec<(usize, usize)> = cap_edges
+        let mut boundary_edges: Vec<(usize, usize)> = cap_edges
             .into_values()
             .filter_map(|(count, directed)| (count == 1).then_some(directed))
             .collect();
+        boundary_edges.sort_unstable();
         let base = mesh.vertices.len() as u32;
         let total = ext_to_orig.len() as u32;
         let flat_points: Vec<Point> = loops.iter().flatten().copied().collect();
@@ -2402,7 +2383,8 @@ mod tests {
         .unwrap();
     }
 
-    fn blend_traced() -> Traced {
+    #[test]
+    fn blend_mode_builds_a_base_and_one_part_per_filament() {
         let square = |x0: f64, x1: f64| -> Contour {
             vec![
                 Point::new(x0, 0.0),
@@ -2411,150 +2393,76 @@ mod tests {
                 Point::new(x0, 10.0),
             ]
         };
-        Traced {
-            palette: vec![Rgb(0, 0, 0), Rgb(128, 128, 128), Rgb(255, 255, 255)],
-            regions: vec![
-                Region {
-                    color: Rgb(0, 0, 0),
-                    color_index: 0,
-                    contours: vec![square(0.0, 5.0)],
-                },
-                Region {
-                    color: Rgb(128, 128, 128),
-                    color_index: 1,
-                    contours: vec![square(5.0, 8.0)],
-                },
-                Region {
-                    color: Rgb(255, 255, 255),
-                    color_index: 2,
-                    contours: vec![square(8.0, 10.0)],
-                },
-            ],
+        let slab = |band: usize, z0: f64, z1: f64, x0: f64| crate::blend::Slab {
+            band,
+            z0,
+            z1,
+            contours: vec![square(x0, 10.0)],
+        };
+        let traced = Traced {
+            palette: vec![Rgb(0, 0, 0), Rgb(0, 128, 0), Rgb(255, 255, 255)],
+            regions: Vec::new(),
             backing: vec![square(0.0, 10.0)],
             image_width: 10,
             image_height: 10,
             disconnected_pieces: 1,
-        }
-    }
-
-    fn mesh_bounds(part: &Part) -> (f64, f64, f64, f64) {
-        let min_x = part
-            .mesh
-            .vertices
-            .iter()
-            .map(|v| v.x)
-            .fold(f64::INFINITY, f64::min);
-        let max_x = part
-            .mesh
-            .vertices
-            .iter()
-            .map(|v| v.x)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let min_z = part
-            .mesh
-            .vertices
-            .iter()
-            .map(|v| v.z)
-            .fold(f64::INFINITY, f64::min);
-        let max_z = part
-            .mesh
-            .vertices
-            .iter()
-            .map(|v| v.z)
-            .fold(f64::NEG_INFINITY, f64::max);
-        (min_x, max_x, min_z, max_z)
-    }
-
-    #[test]
-    fn back_lit_blend_stacks_slabs_dark_in_front_with_fill_down() {
+            blend: Some(crate::trace::BlendTraced {
+                colors: vec![Rgb(0, 0, 0), Rgb(0, 128, 0), Rgb(255, 255, 255)],
+                base_thickness: 0.6,
+                slabs: vec![
+                    slab(1, 0.6, 0.7, 2.0),
+                    slab(1, 0.7, 0.8, 4.0),
+                    slab(2, 0.8, 1.0, 6.0),
+                ],
+            }),
+        };
         let config = Config {
             width: Some(20.0),
-            thickness: 3.0,
             mode: Mode::Blend,
-            lighting: crate::Lighting::Back,
             upside_down: false,
+            holes: vec![HolePosition::CenterRight],
+            hole_diameter: 2.0,
+            hole_inset: 2.0,
             ..Config::default()
         };
-        let parts = build_parts(&blend_traced(), &config).unwrap();
+        let parts = build_parts(&traced, &config).unwrap();
         validate_parts(&parts).unwrap();
         assert_eq!(parts.len(), 3);
-        let black = parts.iter().find(|p| p.color == Rgb(0, 0, 0)).unwrap();
-        let gray = parts
-            .iter()
-            .find(|p| p.color == Rgb(128, 128, 128))
-            .unwrap();
-        let white = parts
-            .iter()
-            .find(|p| p.color == Rgb(255, 255, 255))
-            .unwrap();
-        // The darkest slab is frontmost (highest z) and covers only its own
-        // region; each slab behind it also covers the darker regions in front.
-        let (bx0, bx1, bz0, bz1) = mesh_bounds(black);
-        assert!(bx0.abs() < 1e-9 && (bx1 - 10.0).abs() < 1e-9);
-        assert!((bz0 - 2.0).abs() < 1e-9 && (bz1 - 3.0).abs() < 1e-9);
-        let (gx0, gx1, gz0, gz1) = mesh_bounds(gray);
-        assert!(gx0.abs() < 1e-9 && (gx1 - 16.0).abs() < 1e-9);
-        assert!((gz0 - 1.0).abs() < 1e-9 && (gz1 - 2.0).abs() < 1e-9);
-        let (wx0, wx1, wz0, wz1) = mesh_bounds(white);
-        assert!(wx0.abs() < 1e-9 && (wx1 - 20.0).abs() < 1e-9);
-        assert!(wz0.abs() < 1e-9 && (wz1 - 1.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn front_lit_blend_builds_on_a_dark_base_with_light_in_front() {
-        let mut config = Config {
-            width: Some(20.0),
-            thickness: 3.0,
-            mode: Mode::Blend,
-            upside_down: false,
-            ..Config::default()
+        let bounds_of = |part: &Part| {
+            let fold = |pick: fn(&Vertex) -> f64| {
+                let values = part.mesh.vertices.iter().map(pick);
+                (
+                    values.clone().fold(f64::INFINITY, f64::min),
+                    values.fold(f64::NEG_INFINITY, f64::max),
+                )
+            };
+            (fold(|v| v.x), fold(|v| v.z))
         };
-        let parts = build_parts(&blend_traced(), &config).unwrap();
-        validate_parts(&parts).unwrap();
-        let bounds_of = |parts: &[Part], color: Rgb| {
-            mesh_bounds(parts.iter().find(|p| p.color == color).unwrap())
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // The base spans the whole sign; each filament spans its slabs.
+        let ((x0, x1), (z0, z1)) = bounds_of(&parts[0]);
+        assert!(parts[0].is_backing && near(x0, 0.0) && near(x1, 20.0));
+        assert!(near(z0, 0.0) && near(z1, 0.6));
+        let ((x0, x1), (z0, z1)) = bounds_of(&parts[1]);
+        assert!(near(x0, 4.0) && near(x1, 20.0) && near(z0, 0.6) && near(z1, 0.8));
+        let ((x0, _), (z0, z1)) = bounds_of(&parts[2]);
+        assert!(near(x0, 12.0) && near(z0, 0.8) && near(z1, 1.0));
+        // The hole is cut out of the slabs as well as the base.
+        let volume = |part: &Part| {
+            part.mesh
+                .triangles
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = [t.v1, t.v2, t.v3].map(|i| part.mesh.vertices[i as usize]);
+                    (a.x * (b.y * c.z - b.z * c.y) - a.y * (b.x * c.z - b.z * c.x)
+                        + a.z * (b.x * c.y - b.y * c.x))
+                        / 6.0
+                })
+                .sum::<f64>()
+                .abs()
         };
-        // Front light: black is the full-size base at the back, and each
-        // lighter slab sits in front covering only the lighter regions.
-        let (bx0, bx1, bz0, bz1) = bounds_of(&parts, Rgb(0, 0, 0));
-        assert!(bx0.abs() < 1e-9 && (bx1 - 20.0).abs() < 1e-9);
-        assert!(bz0.abs() < 1e-9 && (bz1 - 1.0).abs() < 1e-9);
-        let (gx0, gx1, gz0, gz1) = bounds_of(&parts, Rgb(128, 128, 128));
-        assert!((gx0 - 10.0).abs() < 1e-9 && (gx1 - 20.0).abs() < 1e-9);
-        assert!((gz0 - 1.0).abs() < 1e-9 && (gz1 - 2.0).abs() < 1e-9);
-        let (wx0, wx1, wz0, wz1) = bounds_of(&parts, Rgb(255, 255, 255));
-        assert!((wx0 - 16.0).abs() < 1e-9 && (wx1 - 20.0).abs() < 1e-9);
-        assert!((wz0 - 2.0).abs() < 1e-9 && (wz1 - 3.0).abs() < 1e-9);
-
-        // --blend-order palette stacks in listed order, first in front.
-        config.blend_order = crate::BlendOrder::Palette;
-        let parts = build_parts(&blend_traced(), &config).unwrap();
-        let (bx0, bx1, bz0, _) = bounds_of(&parts, Rgb(0, 0, 0));
-        assert!(bx0.abs() < 1e-9 && (bx1 - 10.0).abs() < 1e-9);
-        assert!((bz0 - 2.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn blend_mode_layer_thickness_sets_slab_height() {
-        let config = Config {
-            width: Some(20.0),
-            thickness: 3.0,
-            mode: Mode::Blend,
-            lighting: crate::Lighting::Back,
-            upside_down: false,
-            layer_thickness: Some(0.5),
-            ..Config::default()
-        };
-        let parts = build_parts(&blend_traced(), &config).unwrap();
-        validate_parts(&parts).unwrap();
-        let white = parts
-            .iter()
-            .find(|p| p.color == Rgb(255, 255, 255))
-            .unwrap();
-        let black = parts.iter().find(|p| p.color == Rgb(0, 0, 0)).unwrap();
-        let (_, _, wz0, wz1) = mesh_bounds(white);
-        assert!(wz0.abs() < 1e-9 && (wz1 - 0.5).abs() < 1e-9);
-        let (_, _, bz0, bz1) = mesh_bounds(black);
-        assert!((bz0 - 1.0).abs() < 1e-9 && (bz1 - 1.5).abs() < 1e-9);
+        let solid_white = 8.0 * 20.0 * 0.2;
+        let hole = solid_white - volume(&parts[2]);
+        assert!(hole > 0.5 && hole < std::f64::consts::PI * 0.2 + 1e-6);
     }
 }

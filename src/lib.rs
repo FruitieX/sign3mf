@@ -6,6 +6,7 @@
 //! applications with the `vtracer-backend` feature without changing the
 //! printable geometry API.
 
+pub mod blend;
 pub mod color;
 pub mod geometry;
 pub mod mesh;
@@ -31,48 +32,23 @@ pub enum Mode {
     Blend,
 }
 
-/// Front-to-back order of the blend-mode slabs.
+/// Bottom-to-top order of the blend-mode filaments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlendOrder {
-    /// Ordered by luminance to suit the lighting: front light puts the
-    /// lightest colour in front and the darkest at the back as the base;
-    /// back light puts the darkest colour in front.
+    /// Ordered by luminance to suit the lighting: front light builds on the
+    /// darkest filament, back light on the lightest.
     Auto,
-    /// The order the colours are listed in `--palette`, first in front.
+    /// The order the colours are listed in `--palette`, base first.
     Palette,
 }
 
 /// How the finished blend-mode sign is lit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lighting {
-    /// Ambient or front light reflecting back through the slab stack.
+    /// Ambient or front light reflecting off the layered filament.
     Front,
-    /// A light source behind the sign shining through every slab.
+    /// A light source behind the sign shining through the whole stack.
     Back,
-}
-
-/// Returns indices into `colors` (colour, palette index) ordered front to
-/// back for blend mode. The mesh and the preview both use this so the
-/// simulated stack always matches the printed one.
-pub fn blend_layer_order(
-    colors: &[(Rgb, usize)],
-    order: BlendOrder,
-    lighting: Lighting,
-) -> Vec<usize> {
-    let mut indices: Vec<usize> = (0..colors.len()).collect();
-    indices.sort_by(|&a, &b| {
-        let (ca, ia) = colors[a];
-        let (cb, ib) = colors[b];
-        let by_luma = match lighting {
-            Lighting::Front => cb.luminance().total_cmp(&ca.luminance()),
-            Lighting::Back => ca.luminance().total_cmp(&cb.luminance()),
-        };
-        match order {
-            BlendOrder::Auto => by_luma.then(ia.cmp(&ib)),
-            BlendOrder::Palette => ia.cmp(&ib),
-        }
-    });
-    indices
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,11 +90,19 @@ pub struct Config {
     pub mode: Mode,
     pub upside_down: bool,
     pub face_depth: f64,
-    pub layer_thickness: Option<f64>,
+    /// Print layer height in mm for the blend-mode relief.
+    pub layer_height: f64,
+    /// Blend-mode base thickness in mm; `None` gives the base whatever the
+    /// relief leaves of `thickness`.
+    pub base_thickness: Option<f64>,
     pub blend_order: BlendOrder,
     pub lighting: Lighting,
-    /// Default filament transmission distance in mm for the blend preview.
-    pub transmission_distance: f64,
+    /// Blur radius (sigma, mm) applied to the artwork before blend mode
+    /// picks stack heights.
+    pub blend_smoothing: f64,
+    /// Transmission distance in mm for filaments without their own; `None`
+    /// estimates it from the colour.
+    pub transmission_distance: Option<f64>,
     /// Per-palette-entry transmission distances from `--palette #RRGGBB:TD`.
     pub palette_transmission: Vec<Option<f64>>,
     pub corner_radius: f64,
@@ -161,10 +145,12 @@ impl Default for Config {
             mode: Mode::Backed,
             upside_down: true,
             face_depth: 1.0,
-            layer_thickness: None,
+            layer_height: 0.08,
+            base_thickness: None,
             blend_order: BlendOrder::Auto,
             lighting: Lighting::Front,
-            transmission_distance: 1.0,
+            blend_smoothing: 0.15,
+            transmission_distance: None,
             palette_transmission: Vec::new(),
             corner_radius: 0.0,
             chamfer: 0.0,
@@ -203,6 +189,10 @@ pub struct ConversionReport {
     pub parts: usize,
     pub triangles: usize,
     pub disconnected_pieces: usize,
+    /// Blend mode: the filament stack bottom to top, and the layer height
+    /// the model must be sliced at.
+    pub blend_bands: Vec<blend::BlendBand>,
+    pub blend_layer_height: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -210,12 +200,17 @@ pub struct ConversionResult {
     pub parts: Vec<Part>,
     pub report: ConversionReport,
     pub prepared: PreparedImage,
+    pub blend: Option<blend::BlendPlan>,
 }
 
 pub fn convert(config: &Config) -> Result<ConversionResult> {
     validate_config(config)?;
     let mut prepared = preprocess::load_and_prepare(config).context("preparing input artwork")?;
-    let traced = trace::trace(&mut prepared, config).context("tracing artwork boundaries")?;
+    let blend = (config.mode == Mode::Blend)
+        .then(|| blend::plan(&prepared, config).context("planning the blend stack"))
+        .transpose()?;
+    let traced = trace::trace(&mut prepared, config, blend.as_ref())
+        .context("tracing artwork boundaries")?;
     let parts = mesh::build_parts(&traced, config).context("building printable meshes")?;
     if parts.is_empty() {
         return Err(anyhow!(
@@ -232,11 +227,14 @@ pub fn convert(config: &Config) -> Result<ConversionResult> {
         parts: parts.len(),
         triangles,
         disconnected_pieces: traced.disconnected_pieces,
+        blend_bands: blend.as_ref().map(|b| b.bands.clone()).unwrap_or_default(),
+        blend_layer_height: config.layer_height,
     };
     Ok(ConversionResult {
         parts,
         report,
         prepared,
+        blend,
     })
 }
 
@@ -266,9 +264,11 @@ pub fn convert_and_write(config: &Config) -> Result<ConversionReport> {
         svg::write_svg(path, &result.parts).context("writing SVG output")?;
     }
     if let Some(path) = &config.preview_out {
-        if config.mode == Mode::Blend {
-            preprocess::write_blend_preview(path, &result.prepared, config)
-                .context("writing blend preview")?;
+        if let Some(plan) = &result.blend {
+            ensure_parent(path)?;
+            blend::preview_image(plan)
+                .save(path)
+                .with_context(|| format!("saving blend preview {}", path.display()))?;
         } else {
             preprocess::write_preview(path, &result.prepared, &result.parts)
                 .context("writing preview")?;
@@ -312,21 +312,41 @@ fn validate_config(c: &Config) -> Result<()> {
     if c.mode != Mode::Backed && c.backing_color.is_some() {
         return Err(anyhow!("--backing-color is only valid with --mode backed"));
     }
-    if c.mode == Mode::Blend && c.hole_style == HoleStyle::Countersunk {
-        return Err(anyhow!(
-            "countersunk holes are not supported in blend mode; use round holes"
-        ));
-    }
-    if let Some(layer_thickness) = c.layer_thickness {
-        if !layer_thickness.is_finite() || layer_thickness <= 0.0 {
-            return Err(anyhow!("--layer-thickness must be positive"));
+    if c.mode == Mode::Blend {
+        if c.hole_style == HoleStyle::Countersunk {
+            return Err(anyhow!(
+                "countersunk holes are not supported in blend mode; use round holes"
+            ));
+        }
+        if c.chamfer > 0.0 {
+            return Err(anyhow!("--chamfer is not supported in blend mode"));
+        }
+        if c.upside_down {
+            return Err(anyhow!(
+                "blend mode prints base-down; use --orientation right-side-up"
+            ));
+        }
+        if !c.layer_height.is_finite() || c.layer_height <= 0.0 {
+            return Err(anyhow!("--layer-height must be positive"));
+        }
+        if c.base_thickness
+            .is_some_and(|base| !base.is_finite() || base < c.layer_height || base >= c.thickness)
+        {
+            return Err(anyhow!(
+                "--base-thickness must be at least one layer and smaller than --thickness"
+            ));
+        }
+        if !c.blend_smoothing.is_finite() || c.blend_smoothing < 0.0 {
+            return Err(anyhow!("--blend-smoothing must be non-negative"));
+        }
+        if c.blend_order == BlendOrder::Palette && c.palette.is_none() {
+            return Err(anyhow!("--blend-order palette needs an explicit --palette"));
         }
     }
-    if !c.transmission_distance.is_finite() || c.transmission_distance <= 0.0 {
+    if c.transmission_distance
+        .is_some_and(|td| !td.is_finite() || td <= 0.0)
+    {
         return Err(anyhow!("--transmission-distance must be positive"));
-    }
-    if c.blend_order == BlendOrder::Palette && c.palette.is_none() {
-        return Err(anyhow!("--blend-order palette needs an explicit --palette"));
     }
     if !c.corner_radius.is_finite() || c.corner_radius < 0.0 {
         return Err(anyhow!("--corner-radius must be non-negative"));
@@ -458,29 +478,75 @@ mod tests {
 
     #[test]
     fn blend_mode_rules() {
-        let mut config = Config {
+        let blend = || Config {
             input: PathBuf::from("."),
             output: PathBuf::from("test.3mf"),
             width: Some(100.0),
             mode: Mode::Blend,
+            upside_down: false,
             ..Config::default()
         };
-        assert!(validate_config(&config).is_ok());
-
-        config.backing_color = Some(Rgb(255, 255, 255));
-        let error = validate_config(&config).unwrap_err().to_string();
-        assert!(error.contains("--backing-color"));
-        config.backing_color = None;
-
-        config.hole_style = HoleStyle::Countersunk;
-        config.holes = vec![HolePosition::CenterTop];
-        let error = validate_config(&config).unwrap_err().to_string();
-        assert!(error.contains("blend mode"));
-        config.hole_style = HoleStyle::Round;
-        config.holes.clear();
-
-        config.layer_thickness = Some(0.0);
-        let error = validate_config(&config).unwrap_err().to_string();
-        assert!(error.contains("--layer-thickness"));
+        assert!(validate_config(&blend()).is_ok());
+        let rejects = |config: Config, needle: &str| {
+            let error = validate_config(&config).unwrap_err().to_string();
+            assert!(error.contains(needle), "{error}");
+        };
+        rejects(
+            Config {
+                backing_color: Some(Rgb(255, 255, 255)),
+                ..blend()
+            },
+            "--backing-color",
+        );
+        rejects(
+            Config {
+                hole_style: HoleStyle::Countersunk,
+                holes: vec![HolePosition::CenterTop],
+                ..blend()
+            },
+            "blend mode",
+        );
+        rejects(
+            Config {
+                chamfer: 0.2,
+                ..blend()
+            },
+            "--chamfer",
+        );
+        rejects(
+            Config {
+                upside_down: true,
+                ..blend()
+            },
+            "right-side-up",
+        );
+        rejects(
+            Config {
+                layer_height: 0.0,
+                ..blend()
+            },
+            "--layer-height",
+        );
+        rejects(
+            Config {
+                base_thickness: Some(3.0),
+                ..blend()
+            },
+            "--base-thickness",
+        );
+        rejects(
+            Config {
+                blend_order: BlendOrder::Palette,
+                ..blend()
+            },
+            "--palette",
+        );
+        rejects(
+            Config {
+                transmission_distance: Some(0.0),
+                ..blend()
+            },
+            "--transmission-distance",
+        );
     }
 }

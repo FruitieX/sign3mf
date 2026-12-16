@@ -1,8 +1,9 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::{ArgAction, Parser, ValueEnum};
 use sign3mf::{
-    color::parse_hex, color::parse_palette_entries, convert_and_write, BlendOrder, Config,
-    CountersinkSide, Filter, HolePosition, HoleStyle, Lighting, Mode, PartsMode, TraceMode,
+    color::parse_filament_library, color::parse_hex, color::parse_palette_entries,
+    convert_and_write, BlendOrder, Config, CountersinkSide, Filter, HolePosition, HoleStyle,
+    Lighting, Mode, PartsMode, TraceMode,
 };
 use std::path::PathBuf;
 
@@ -39,13 +40,22 @@ struct Args {
     colors: Option<usize>,
     #[arg(
         long,
-        help = "Explicit filament palette as comma-separated #RRGGBB entries. In blend mode an entry may add its transmission distance in mm (#RRGGBB:TD) for the preview."
+        help = "Explicit palette as comma-separated #RRGGBB entries or names from --filaments. For blend mode an entry may add its transmission distance in mm, e.g. '#101010:0.3,#F0F0F0:5'."
     )]
     palette: Option<String>,
-    #[arg(long, value_enum, default_value_t=ModeArg::Backed, help = "Geometry mode: backed uses a backing layer plus a colored face; full-depth extrudes each color through the full thickness; blend stacks one translucent slab per color, darkest in front, so layered filament optically mixes the colors.")]
+    #[arg(
+        long,
+        help = "Filament library file with one 'name,#RRGGBB[,TD]' spool per line (TD = transmission distance in mm); lets --palette refer to spools by name."
+    )]
+    filaments: Option<PathBuf>,
+    #[arg(long, value_enum, default_value_t=ModeArg::Backed, help = "Geometry mode: backed uses a backing layer plus a colored face; full-depth extrudes each color through the full thickness; blend prints a layered relief where thin layers of a few translucent filaments mix into many tones.")]
     mode: ModeArg,
-    #[arg(long, value_enum, default_value_t = OrientationArg::UpsideDown, help = "Print orientation: upside-down rotates 180° around Y, putting the colored face against the build plate. Default: upside-down.")]
-    orientation: OrientationArg,
+    #[arg(
+        long,
+        value_enum,
+        help = "Print orientation: upside-down rotates 180° around Y, putting the colored face against the build plate. Default: upside-down, or right-side-up in blend mode, which has to print base-down."
+    )]
+    orientation: Option<OrientationArg>,
     #[arg(
         long,
         default_value_t = 1.0,
@@ -54,19 +64,30 @@ struct Args {
     face_depth: f64,
     #[arg(
         long,
-        help = "Per-slab thickness in millimetres (mm) for blend mode. Default: --thickness divided by the number of colors."
+        default_value_t = 0.08,
+        help = "Blend mode: print layer height in mm. Slice the model at exactly this layer height, with a first layer that is a multiple of it."
     )]
-    layer_thickness: Option<f64>,
-    #[arg(long, value_enum, default_value_t = LightingArg::Front, help = "How the blend-mode sign will be lit. front (ambient/front light) builds on the darkest colour at the back with lighter slabs in front; back (light behind the sign) puts the darkest slab in front. Also selects the preview model.")]
+    layer_height: f64,
+    #[arg(
+        long,
+        help = "Blend mode: thickness of the solid base in mm. Default: whatever the relief leaves of --thickness, at least 0.6 mm."
+    )]
+    base_thickness: Option<f64>,
+    #[arg(long, value_enum, default_value_t = LightingArg::Front, help = "Blend mode: how the sign will be lit. front (ambient or front light) builds on the darkest filament; back (a light behind the sign) builds on the lightest.")]
     lighting: LightingArg,
-    #[arg(long, value_enum, default_value_t = BlendOrderArg::Auto, help = "Blend-mode slab order: auto orders by luminance to suit --lighting; palette stacks the --palette colours in the listed order, first in front.")]
+    #[arg(long, value_enum, default_value_t = BlendOrderArg::Auto, help = "Blend mode: filament order from the base up. auto orders by luminance to suit --lighting; palette uses the order of --palette, base first.")]
     blend_order: BlendOrderArg,
     #[arg(
         long,
-        default_value_t = 1.0,
-        help = "Default filament transmission distance in mm for the blend-mode front-lit preview: the thickness at which a filament hides what is behind it. Override per colour with --palette #RRGGBB:TD."
+        help = "Blend mode: transmission distance in mm (the thickness at which a filament hides what is behind it) for filaments that do not list their own. Default: estimated from each colour."
     )]
-    transmission_distance: f64,
+    transmission_distance: Option<f64>,
+    #[arg(
+        long,
+        default_value_t = 0.15,
+        help = "Blend mode: blur radius in mm applied to the artwork before stack heights are picked, so pixel noise does not become unprintable specks. 0 disables."
+    )]
+    blend_smoothing: f64,
     #[arg(
         long,
         default_value_t = 0.0,
@@ -173,7 +194,7 @@ struct Args {
     svg_out: Option<PathBuf>,
     #[arg(
         long,
-        help = "Write a preview PNG of the processed artwork. In blend mode this instead simulates how the stacked slabs look under --lighting."
+        help = "Write a preview PNG of the processed artwork. In blend mode this is the simulated look of the printed stack under --lighting."
     )]
     preview_out: Option<PathBuf>,
     #[arg(long)]
@@ -245,11 +266,24 @@ fn main() -> Result<()> {
     if args.colors.is_some() && args.palette.is_some() {
         return Err(anyhow!("--palette conflicts with --colors"));
     }
+    let library = match &args.filaments {
+        Some(path) => parse_filament_library(
+            &std::fs::read_to_string(path)
+                .with_context(|| format!("reading filament library {}", path.display()))?,
+        )
+        .with_context(|| format!("parsing filament library {}", path.display()))?,
+        None => Vec::new(),
+    };
     let palette_entries = args
         .palette
         .as_deref()
-        .map(parse_palette_entries)
+        .map(|palette| parse_palette_entries(palette, &library))
         .transpose()?;
+    let mode = match args.mode {
+        ModeArg::FullDepth => Mode::FullDepth,
+        ModeArg::Backed => Mode::Backed,
+        ModeArg::Blend => Mode::Blend,
+    };
     let config = Config {
         input: args.input,
         output: args.output,
@@ -264,14 +298,15 @@ fn main() -> Result<()> {
             .as_ref()
             .map(|entries| entries.iter().map(|(_, td)| *td).collect())
             .unwrap_or_default(),
-        mode: match args.mode {
-            ModeArg::FullDepth => Mode::FullDepth,
-            ModeArg::Backed => Mode::Backed,
-            ModeArg::Blend => Mode::Blend,
+        mode,
+        upside_down: match args.orientation {
+            Some(orientation) => matches!(orientation, OrientationArg::UpsideDown),
+            None => mode != Mode::Blend,
         },
-        upside_down: matches!(args.orientation, OrientationArg::UpsideDown),
         face_depth: args.face_depth,
-        layer_thickness: args.layer_thickness,
+        layer_height: args.layer_height,
+        base_thickness: args.base_thickness,
+        blend_smoothing: args.blend_smoothing,
         lighting: match args.lighting {
             LightingArg::Front => Lighting::Front,
             LightingArg::Back => Lighting::Back,
@@ -348,6 +383,32 @@ fn main() -> Result<()> {
         report.triangles,
         report.disconnected_pieces
     );
+    if !report.blend_bands.is_empty() {
+        println!(
+            "blend stack, bottom to top (slice at {} mm layers):",
+            report.blend_layer_height
+        );
+        for (i, band) in report.blend_bands.iter().enumerate() {
+            println!(
+                "  {}. {}  {:.2}-{:.2} mm  {}  TD {:.2} mm{}",
+                i + 1,
+                band.filament.color,
+                band.z0,
+                band.z1,
+                if i == 0 {
+                    "base".to_string()
+                } else {
+                    format!("{} layers", band.layers)
+                },
+                band.filament.transmission_distance,
+                if band.filament.estimated {
+                    " (estimated from colour)"
+                } else {
+                    ""
+                },
+            );
+        }
+    }
     println!(
         "palette: {}",
         report

@@ -29,21 +29,7 @@ right-side-up` to keep the face on top of the build plate.
 `--mode full-depth` gives every
 colour the full requested thickness. `--mode backed` creates a separately
 named backing from the visible artwork and puts each colour in the remaining
-face depth in mm. `--mode blend` stacks one translucent slab per colour: each
-slab prints its own colour region plus every region in front of it, so the
-layered filament optically mixes the colours. `--lighting` says how the sign
-will be lit and picks the stacking order: `front` (default, ambient or front
-light) builds on the darkest colour as a full-size base at the back with
-lighter slabs in front; `back` (light behind the sign) puts the darkest slab in
-front. `--blend-order palette` instead stacks the `--palette` colours in the
-order listed, first in front. Slab height comes from `--layer-thickness` in mm
-and defaults to the total thickness divided by the number of colours; chamfers
-and countersunk holes are not available in blend mode. In blend mode
-`--preview-out` simulates the stack under `--lighting` instead of writing the
-flat quantised artwork. The front-lit preview needs each filament's
-transmission distance (the thickness in mm at which it hides what is behind
-it): set a default with `--transmission-distance` (1.0 mm) and per colour with
-`--palette '#000000:0.5,#FFFFFF:2.5'`. `--parts color` groups
+face depth in mm. `--parts color` groups
 disconnected shells of one colour into one mesh; `--parts region` creates one
 part per disconnected region.
 
@@ -69,6 +55,60 @@ depth; use `--countersink-depth`, `--countersink-angle`, or an explicit
 default) opens on the artwork face; use `back` for the backing face.
 Countersunk holes may be combined with `--chamfer`, but the hole inset must
 leave room for both the countersink opening radius and the outer chamfer.
+
+## Blend mode
+
+`--mode blend` turns shaded artwork into a layered relief in which a few
+translucent filaments mix into many tones. The sign is a solid base in the
+first filament with thin layers of each further filament on top, so every
+colour change happens at a layer height and needs no per-layer tool changes.
+Where the artwork is closer to a lower filament the stack stays short and that
+filament shows through; where it is closer to a higher one the stack grows.
+
+```text
+sign3mf --input art.png --output art.3mf --width 150 --mode blend --colors 4 --preview-out preview.png
+sign3mf --input art.png --output art.3mf --width 150 --mode blend --palette '#0B1F0E:0.3,#2F6B2A:0.9,#A9C23F:2.5,#F4F1C9:4.5'
+sign3mf --input art.png --output art.3mf --width 150 --mode blend --filaments shelf.csv --palette 'Jet Black,Forest,Lime,Ivory'
+```
+
+- **Filaments.** `--palette` lists the filaments you have; without it,
+  `--colors N` suggests N colours spread along the artwork's dark-to-light
+  range. One stack can only run through its filaments in order, so colours off
+  that ramp (a red detail in green artwork) come out as the nearest tone on it.
+- **Order.** `--lighting front` (default, ambient or front light) builds on the
+  darkest filament; `--lighting back` (a light behind the sign) builds on the
+  lightest. `--blend-order palette` uses the order of `--palette` instead,
+  base first.
+- **Transmission distance (TD).** The thickness in mm at which a filament hides
+  what is behind it; it decides how thick each filament's band is and what the
+  stack looks like. Give it per filament as `#RRGGBB:TD`, or for all unlisted
+  ones with `--transmission-distance`. Without either it is estimated from the
+  colour, which is only a rough guess: black filaments are around 0.2 to 0.6 mm
+  and whites several mm, but spools of the same colour differ a lot. Use the
+  value your filament vendor publishes or one you measured.
+- **Filament library.** `--filaments FILE` reads one `name,#RRGGBB[,TD]` spool
+  per line (blank lines and `//` comments are skipped) so `--palette` can name
+  spools instead of repeating their values.
+- **Heights.** `--thickness` is the maximum total height. Each band above the
+  base wants to be one TD thick and all bands shrink in proportion when that
+  does not fit; the base takes what is left, at least 0.6 mm, or exactly
+  `--base-thickness`. `--layer-height` (default 0.08 mm) is the step between
+  tones.
+- **Printing.** Slice at exactly `--layer-height`, with a first layer that is a
+  multiple of it, face up (blend mode always uses `--orientation
+  right-side-up`). The 3MF holds one part per filament; the printed summary
+  lists where each filament starts for printers that swap filament by hand.
+- **Preview.** `--preview-out` writes the simulated look of the print: front
+  light treats each filament as a coat that hides 90% of what is below it at
+  one TD, over a white wall; back light dims and tints white light through the
+  whole stack. It is a model, not a photograph.
+- `--blend-smoothing` (mm, default 0.15) blurs the artwork before heights are
+  picked so pixel noise does not become specks; loops smaller than
+  `--speckle-area` (default 0.04 mm² here) are dropped. Round holes and
+  `--corner-radius` work; chamfers and countersunk holes do not.
+
+
+## Output
 
 The 3MF contains one parent component object and a build item referencing it.
 Each colour has a stable name such as `color_01_FFCC00` and a standard display
