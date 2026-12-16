@@ -1,9 +1,9 @@
 use anyhow::{anyhow, Context, Result};
-use clap::{ArgAction, Parser, ValueEnum};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use sign3mf::{
-    color::parse_filament_library, color::parse_hex, color::parse_palette_entries,
-    convert_and_write, BlendOrder, Config, CountersinkSide, Filter, HolePosition, HoleStyle,
-    Lighting, Mode, PartsMode, TraceMode,
+    calibrate::WedgeConfig, color::parse_filament_library, color::parse_hex,
+    color::parse_palette_entries, convert_and_write, write_calibration, BlendOrder, Config,
+    CountersinkSide, Filter, HolePosition, HoleStyle, Lighting, Mode, PartsMode, TraceMode,
 };
 use std::path::PathBuf;
 
@@ -11,13 +11,17 @@ use std::path::PathBuf;
 #[command(
     name = "sign3mf",
     version,
-    about = "Convert bitmap artwork into a multipart printable 3MF sign"
+    about = "Convert bitmap artwork into a multipart printable 3MF sign",
+    subcommand_negates_reqs = true,
+    args_conflicts_with_subcommands = true
 )]
 struct Args {
-    #[arg(long)]
-    input: PathBuf,
-    #[arg(long)]
-    output: PathBuf,
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[arg(long, required = true)]
+    input: Option<PathBuf>,
+    #[arg(long, required = true)]
+    output: Option<PathBuf>,
     #[arg(
         long,
         conflicts_with = "height",
@@ -48,6 +52,11 @@ struct Args {
         help = "Filament library file with one 'name,#RRGGBB[,TD]' spool per line (TD = transmission distance in mm); lets --palette refer to spools by name."
     )]
     filaments: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Blend mode: accent filaments, in the same syntax as --palette. An accent is printed on top of the stack wherever the artwork is closer to it than to anything the palette's dark-to-light ramp can produce, e.g. a red detail in green artwork."
+    )]
+    accent: Option<String>,
     #[arg(long, value_enum, default_value_t=ModeArg::Backed, help = "Geometry mode: backed uses a backing layer plus a colored face; full-depth extrudes each color through the full thickness; blend prints a layered relief where thin layers of a few translucent filaments mix into many tones.")]
     mode: ModeArg,
     #[arg(
@@ -201,6 +210,44 @@ struct Args {
     force: bool,
 }
 
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Write a calibration print for measuring a filament's transmission
+    /// distance: a base that is dark on one side and light on the other
+    /// under a staircase of the filament. The first step that hides the
+    /// border between the two halves is one transmission distance thick.
+    Calibrate {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(
+            long,
+            default_value = "#808080",
+            help = "Display colour of the filament under test."
+        )]
+        color: String,
+        #[arg(
+            long,
+            default_value_t = 0.08,
+            help = "Print layer height in mm; slice at exactly this height."
+        )]
+        layer_height: f64,
+        #[arg(
+            long,
+            default_value_t = 6.0,
+            help = "Thickness of the tallest step in mm. Lower it for dark, opaque filaments to get a quicker print with finer steps."
+        )]
+        max_thickness: f64,
+        #[arg(
+            long,
+            default_value_t = 16,
+            help = "Number of steps, spaced geometrically from one layer to --max-thickness."
+        )]
+        steps: usize,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ModeArg {
     FullDepth,
@@ -258,8 +305,50 @@ enum PartsArg {
     Region,
 }
 
+fn calibrate(command: Command) -> Result<()> {
+    let Command::Calibrate {
+        output,
+        color,
+        layer_height,
+        max_thickness,
+        steps,
+        force,
+    } = command;
+    let wedge = WedgeConfig {
+        color: parse_hex(&color)?,
+        layer_height,
+        max_thickness,
+        steps,
+        ..WedgeConfig::default()
+    };
+    let thicknesses = write_calibration(&output, &wedge, force)?;
+    println!(
+        "wrote {:.0} × {:.0} mm calibration print; slice at {} mm layers",
+        (thicknesses.len() + 1) as f64 * wedge.step_width,
+        wedge.depth,
+        layer_height
+    );
+    println!(
+        "parts: base_dark and base_light (any opaque dark and light filament), sample (the filament to measure)"
+    );
+    println!("the first step is bare base; every fifth step has a notch in its edge");
+    for (i, thickness) in thicknesses.iter().enumerate() {
+        println!("  step {:>2}: {:.2} mm", i + 1, thickness);
+    }
+    println!(
+        "under the light the sign will hang in, find the first step that hides the border between the dark and light halves: its thickness is the transmission distance"
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if let Some(command) = args.command.take() {
+        return calibrate(command);
+    }
+    let (Some(input), Some(output)) = (args.input.take(), args.output.take()) else {
+        return Err(anyhow!("--input and --output are required"));
+    };
     if args.width.is_none() && args.height.is_none() {
         return Err(anyhow!("provide exactly one of --width or --height"));
     }
@@ -279,14 +368,20 @@ fn main() -> Result<()> {
         .as_deref()
         .map(|palette| parse_palette_entries(palette, &library))
         .transpose()?;
+    let accents = args
+        .accent
+        .as_deref()
+        .map(|accent| parse_palette_entries(accent, &library))
+        .transpose()?
+        .unwrap_or_default();
     let mode = match args.mode {
         ModeArg::FullDepth => Mode::FullDepth,
         ModeArg::Backed => Mode::Backed,
         ModeArg::Blend => Mode::Blend,
     };
     let config = Config {
-        input: args.input,
-        output: args.output,
+        input,
+        output,
         width: args.width,
         height: args.height,
         thickness: args.thickness,
@@ -304,6 +399,7 @@ fn main() -> Result<()> {
             None => mode != Mode::Blend,
         },
         face_depth: args.face_depth,
+        accents,
         layer_height: args.layer_height,
         base_thickness: args.base_thickness,
         blend_smoothing: args.blend_smoothing,
@@ -408,6 +504,20 @@ fn main() -> Result<()> {
                 },
             );
         }
+    }
+    for (i, accent) in report.blend_accents.iter().enumerate() {
+        println!(
+            "  accent {}. {}  up to {} layers on top of the stack  TD {:.2} mm{}",
+            i + 1,
+            accent.filament.color,
+            accent.max_layers,
+            accent.filament.transmission_distance,
+            if accent.filament.estimated {
+                " (estimated from colour)"
+            } else {
+                ""
+            },
+        );
     }
     println!(
         "palette: {}",

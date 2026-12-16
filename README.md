@@ -68,13 +68,21 @@ filament shows through; where it is closer to a higher one the stack grows.
 ```text
 sign3mf --input art.png --output art.3mf --width 150 --mode blend --colors 4 --preview-out preview.png
 sign3mf --input art.png --output art.3mf --width 150 --mode blend --palette '#0B1F0E:0.3,#2F6B2A:0.9,#A9C23F:2.5,#F4F1C9:4.5'
-sign3mf --input art.png --output art.3mf --width 150 --mode blend --filaments shelf.csv --palette 'Jet Black,Forest,Lime,Ivory'
+sign3mf --input art.png --output art.3mf --width 150 --mode blend --filaments shelf.csv --palette 'Jet Black,Forest,Lime,Ivory' --accent 'Signal Red'
+sign3mf calibrate --output wedge.3mf --color '#2F6B2A'
 ```
 
 - **Filaments.** `--palette` lists the filaments you have; without it,
   `--colors N` suggests N colours spread along the artwork's dark-to-light
   range. One stack can only run through its filaments in order, so colours off
   that ramp (a red detail in green artwork) come out as the nearest tone on it.
+- **Accents.** `--accent` lists further filaments, in the same syntax as
+  `--palette`, for exactly those colours. Wherever the artwork is clearly
+  closer to an accent than to anything on the ramp, the stack ends early and
+  finishes with up to one TD of the accent, thin over a dark stack for a dark
+  shade and thick over a light one for a bright shade. The layers an accent
+  shares with other filaments need a filament change each, so an accent costs
+  print time roughly in proportion to how tall its regions are.
 - **Order.** `--lighting front` (default, ambient or front light) builds on the
   darkest filament; `--lighting back` (a light behind the sign) builds on the
   lightest. `--blend-order palette` uses the order of `--palette` instead,
@@ -85,7 +93,15 @@ sign3mf --input art.png --output art.3mf --width 150 --mode blend --filaments sh
   ones with `--transmission-distance`. Without either it is estimated from the
   colour, which is only a rough guess: black filaments are around 0.2 to 0.6 mm
   and whites several mm, but spools of the same colour differ a lot. Use the
-  value your filament vendor publishes or one you measured.
+  value your filament vendor publishes or measure it with `sign3mf calibrate`.
+- **Calibration print.** `sign3mf calibrate --output wedge.3mf` writes a strip
+  whose base is dark along one edge and light along the other, under a
+  staircase of the filament to measure. The command lists the thickness of
+  every step; under the light the sign will hang in, the first step that hides
+  the border between the two halves is one TD thick. The first step is bare
+  base and every fifth has a notch in its edge. `--max-thickness` (default
+  6 mm) sets the tallest step and `--steps` their number; for a dark filament
+  `--max-thickness 1.5` prints faster and resolves finer.
 - **Filament library.** `--filaments FILE` reads one `name,#RRGGBB[,TD]` spool
   per line (blank lines and `//` comments are skipped) so `--palette` can name
   spools instead of repeating their values.
@@ -96,10 +112,11 @@ sign3mf --input art.png --output art.3mf --width 150 --mode blend --filaments sh
   tones.
 - **Printing.** Slice at exactly `--layer-height`, with a first layer that is a
   multiple of it, face up (blend mode always uses `--orientation
-  right-side-up`). The 3MF holds one part per filament; the printed summary
-  lists where each filament starts for printers that swap filament by hand.
+  right-side-up`). The 3MF holds one part per filament and accent; the printed
+  summary lists where each filament starts for printers that swap filament by
+  hand.
 - **Preview.** `--preview-out` writes the simulated look of the print: front
-  light treats each filament as a coat that hides 90% of what is below it at
+  light treats each filament as a coat that hides 95% of what is below it at
   one TD, over a white wall; back light dims and tints white light through the
   whole stack. It is a model, not a photograph.
 - `--blend-smoothing` (mm, default 0.15) blurs the artwork before heights are

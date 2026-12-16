@@ -155,31 +155,31 @@ pub fn build_parts(traced: &Traced, config: &Config) -> Result<Vec<Part>> {
     let mut parts = Vec::new();
     if let Some(blend) = &traced.blend {
         // Layered relief: a solid base in the first filament, then every
-        // further filament as a stack of thin slabs. The slabs of one filament
+        // further filament (and accent) as a stack of thin slabs. The slabs of one filament
         // are separate closed shells in one part, so the slicer sees one
         // object per filament and every colour change falls on a layer.
-        let filament_part = |band: usize, mesh: Mesh| Part {
-            name: format!("filament_{:02}_{}", band + 1, blend.colors[band].hex()),
-            color: blend.colors[band],
+        let filament_part = |index: usize, mesh: Mesh| Part {
+            name: blend.parts[index].0.clone(),
+            color: blend.parts[index].1,
             mesh,
-            is_backing: band == 0,
-            region_index: band,
+            is_backing: index == 0,
+            region_index: index,
         };
         let base_groups = subtract_holes(backing_groups.clone(), &hole_paths);
         parts.push(filament_part(
             0,
             extrude_groups(&base_groups, 0.0, blend.base_thickness)?,
         ));
-        for band in 1..blend.colors.len() {
+        for index in 1..blend.parts.len() {
             let mut mesh = Mesh::default();
-            for slab in blend.slabs.iter().filter(|slab| slab.band == band) {
+            for slab in blend.slabs.iter().filter(|slab| slab.part == index) {
                 let groups = normalize_groups(&slab.contours);
                 if !groups.is_empty() {
                     append_mesh(&mut mesh, extrude_groups(&groups, slab.z0, slab.z1)?);
                 }
             }
             if !mesh.triangles.is_empty() {
-                parts.push(filament_part(band, mesh));
+                parts.push(filament_part(index, mesh));
             }
         }
     } else if config.mode == Mode::Backed {
@@ -379,7 +379,7 @@ fn point_in_groups(point: Point, groups: &[(Contour, Vec<Contour>)]) -> bool {
     })
 }
 
-fn subtract_holes(
+pub(crate) fn subtract_holes(
     groups: Vec<(Contour, Vec<Contour>)>,
     hole_paths: &[Contour],
 ) -> Vec<(Contour, Vec<Contour>)> {
@@ -577,7 +577,7 @@ fn add_region_parts(
     Ok(())
 }
 
-fn group_contours(contours: &[Contour]) -> Vec<(Contour, Vec<Contour>)> {
+pub(crate) fn group_contours(contours: &[Contour]) -> Vec<(Contour, Vec<Contour>)> {
     if contours.is_empty() {
         return Vec::new();
     }
@@ -709,7 +709,7 @@ fn contours_match(a: &Contour, b: &Contour) -> bool {
     bounds_match && (signed_area(a).abs() - signed_area(b).abs()).abs() <= scale * scale * 1e-7
 }
 
-fn append_mesh(destination: &mut Mesh, source: Mesh) {
+pub(crate) fn append_mesh(destination: &mut Mesh, source: Mesh) {
     let base = destination.vertices.len() as u32;
     destination.vertices.extend(source.vertices);
     destination
@@ -1521,7 +1521,7 @@ fn add_loop_rings(mesh: &mut Mesh, lower: &[u32], upper: &[u32], edges: &[(usize
     }
 }
 
-fn extrude_groups(groups: &[(Contour, Vec<Contour>)], z0: f64, z1: f64) -> Result<Mesh> {
+pub(crate) fn extrude_groups(groups: &[(Contour, Vec<Contour>)], z0: f64, z1: f64) -> Result<Mesh> {
     if z1 <= z0 {
         return Err(anyhow!("extrusion depth must be positive"));
     }
@@ -2393,8 +2393,8 @@ mod tests {
                 Point::new(x0, 10.0),
             ]
         };
-        let slab = |band: usize, z0: f64, z1: f64, x0: f64| crate::blend::Slab {
-            band,
+        let slab = |part: usize, z0: f64, z1: f64, x0: f64| crate::blend::Slab {
+            part,
             z0,
             z1,
             contours: vec![square(x0, 10.0)],
@@ -2407,7 +2407,11 @@ mod tests {
             image_height: 10,
             disconnected_pieces: 1,
             blend: Some(crate::trace::BlendTraced {
-                colors: vec![Rgb(0, 0, 0), Rgb(0, 128, 0), Rgb(255, 255, 255)],
+                parts: vec![
+                    ("filament_01_000000".to_string(), Rgb(0, 0, 0)),
+                    ("filament_02_008000".to_string(), Rgb(0, 128, 0)),
+                    ("filament_03_FFFFFF".to_string(), Rgb(255, 255, 255)),
+                ],
                 base_thickness: 0.6,
                 slabs: vec![
                     slab(1, 0.6, 0.7, 2.0),

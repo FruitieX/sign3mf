@@ -7,6 +7,7 @@
 //! printable geometry API.
 
 pub mod blend;
+pub mod calibrate;
 pub mod color;
 pub mod geometry;
 pub mod mesh;
@@ -105,6 +106,10 @@ pub struct Config {
     pub transmission_distance: Option<f64>,
     /// Per-palette-entry transmission distances from `--palette #RRGGBB:TD`.
     pub palette_transmission: Vec<Option<f64>>,
+    /// Blend-mode accent filaments with their optional transmission
+    /// distances: colours printed on top of the stack where the artwork is
+    /// off the ramp the palette can produce.
+    pub accents: Vec<(Rgb, Option<f64>)>,
     pub corner_radius: f64,
     pub chamfer: f64,
     pub hole_style: HoleStyle,
@@ -152,6 +157,7 @@ impl Default for Config {
             blend_smoothing: 0.15,
             transmission_distance: None,
             palette_transmission: Vec::new(),
+            accents: Vec::new(),
             corner_radius: 0.0,
             chamfer: 0.0,
             hole_style: HoleStyle::Round,
@@ -192,6 +198,7 @@ pub struct ConversionReport {
     /// Blend mode: the filament stack bottom to top, and the layer height
     /// the model must be sliced at.
     pub blend_bands: Vec<blend::BlendBand>,
+    pub blend_accents: Vec<blend::Accent>,
     pub blend_layer_height: f64,
 }
 
@@ -228,6 +235,10 @@ pub fn convert(config: &Config) -> Result<ConversionResult> {
         triangles,
         disconnected_pieces: traced.disconnected_pieces,
         blend_bands: blend.as_ref().map(|b| b.bands.clone()).unwrap_or_default(),
+        blend_accents: blend
+            .as_ref()
+            .map(|b| b.accents.clone())
+            .unwrap_or_default(),
         blend_layer_height: config.layer_height,
     };
     Ok(ConversionResult {
@@ -275,6 +286,25 @@ pub fn convert_and_write(config: &Config) -> Result<ConversionReport> {
         }
     }
     Ok(result.report)
+}
+
+/// Writes the transmission-distance calibration print and returns the
+/// thickness in mm of the filament under test on each step.
+pub fn write_calibration(
+    path: &Path,
+    wedge: &calibrate::WedgeConfig,
+    force: bool,
+) -> Result<Vec<f64>> {
+    if path.exists() && !force {
+        return Err(anyhow!(
+            "output {} already exists; pass --force to replace it",
+            path.display()
+        ));
+    }
+    let wedge = calibrate::build_wedge(wedge).context("building the calibration print")?;
+    mesh::validate_parts(&wedge.parts).context("validating printable geometry")?;
+    package::write_3mf(path, &wedge.parts).context("writing 3MF output")?;
+    Ok(wedge.steps)
 }
 
 fn validate_config(c: &Config) -> Result<()> {
@@ -342,6 +372,9 @@ fn validate_config(c: &Config) -> Result<()> {
         if c.blend_order == BlendOrder::Palette && c.palette.is_none() {
             return Err(anyhow!("--blend-order palette needs an explicit --palette"));
         }
+    }
+    if c.mode != Mode::Blend && !c.accents.is_empty() {
+        return Err(anyhow!("--accent is only valid with --mode blend"));
     }
     if c.transmission_distance
         .is_some_and(|td| !td.is_finite() || td <= 0.0)

@@ -34,8 +34,9 @@ pub struct Traced {
 
 #[derive(Debug, Clone)]
 pub struct BlendTraced {
-    /// Filament colours bottom to top; `slabs` index into this.
-    pub colors: Vec<Rgb>,
+    /// Name and colour of every filament part: the ramp bottom to top, then
+    /// the accents. `slabs` index into this and the first is the base.
+    pub parts: Vec<(String, Rgb)>,
     pub base_thickness: f64,
     pub slabs: Vec<crate::blend::Slab>,
 }
@@ -94,16 +95,24 @@ pub fn trace(
         return Err(anyhow!("backing union is empty"));
     }
     if let Some(plan) = blend {
-        let colors: Vec<Rgb> = plan.bands.iter().map(|b| b.filament.color).collect();
+        let ramp = plan.bands.iter().enumerate().map(|(i, band)| {
+            let color = band.filament.color;
+            (format!("filament_{:02}_{}", i + 1, color.hex()), color)
+        });
+        let accents = plan.accents.iter().enumerate().map(|(i, accent)| {
+            let color = accent.filament.color;
+            (format!("accent_{:02}_{}", i + 1, color.hex()), color)
+        });
+        let parts: Vec<(String, Rgb)> = ramp.chain(accents).collect();
         return Ok(Traced {
-            palette: colors.clone(),
+            palette: parts.iter().map(|(_, color)| *color).collect(),
             regions,
             backing,
             image_width: image.width,
             image_height: image.height,
             disconnected_pieces,
             blend: Some(BlendTraced {
-                colors,
+                parts,
                 base_thickness: plan.bands[0].z1,
                 slabs: crate::blend::trace_slabs_for_config(plan, image, config),
             }),
