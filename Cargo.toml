@@ -20,7 +20,7 @@ earcutr = "0.4"
 i_overlay = "8.1"
 image = { version = "0.25", default-features = true }
 thiserror = "1"
-quick-xml = "0.37"
+quick-xml = "0.43"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 vtracer = { version = "=1.0.0-alpha.4", optional = true }
 lib3mf = { version = "0.1", optional = true }
