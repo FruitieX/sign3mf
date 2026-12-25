@@ -1833,9 +1833,9 @@ dependencies = [
 
 [[package]]
 name = "vtracer"
-version = "1.0.0-alpha.4"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cac269b3a4a6dc1571cc35955633e9ac8fcd2a2e8f9b77105676b15181e6453c"
+checksum = "fc673766e9f22bc8ce87d0755db18684eec467c60d406463f5520058b0ce2ab1"
 dependencies = [
  "flo_curves 0.8.1",
  "visioncortex",
