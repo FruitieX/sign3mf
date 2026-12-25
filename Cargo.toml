@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-earcutr = "0.4"
+earcutr = "0.5"
 i_overlay = "8.1"
 image = { version = "0.25", default-features = true }
 thiserror = "1"
