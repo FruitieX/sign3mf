@@ -17,7 +17,7 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 earcutr = "0.4"
-i_overlay = "8.1"
+i_overlay = "9.0"
 image = { version = "0.25", default-features = true }
 thiserror = "1"
 quick-xml = "0.37"
