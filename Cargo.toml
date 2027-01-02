@@ -14,16 +14,14 @@ name = "sign3mf"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-earcutr = "0.4"
-i_overlay = "8.1"
-image = { version = "0.25", default-features = true }
-thiserror = "1"
-quick-xml = "0.37"
-zip = { version = "2", default-features = false, features = ["deflate"] }
-vtracer = { version = "=1.0.0-alpha.4", optional = true }
-lib3mf = { version = "0.1", optional = true }
+anyhow = "=1.0.106"
+clap = { version = "=4.6.10", features = ["derive"] }
+earcutr = "=0.5.0"
+i_overlay = "=9.5.0"
+image = { version = "=0.25.10", default-features = true }
+zip = { version = "=9.10.1", default-features = false, features = ["deflate"] }
+vtracer = { version = "=1.1.0", optional = true }
+lib3mf = { version = "=0.1.7", optional = true }
 
 [features]
 default = []
@@ -31,4 +29,4 @@ vtracer-backend = ["dep:vtracer"]
 lib3mf-backend = ["dep:lib3mf"]
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = "=3.27.0"

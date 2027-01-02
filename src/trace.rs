@@ -371,3 +371,28 @@ pub fn vtracer_svg(image: &PreparedImage, config: &Config) -> Result<String> {
         .to_svg(&input)
         .map_err(|e| anyhow!("VTracer tracing failed: {e}"))
 }
+
+#[cfg(all(test, feature = "vtracer-backend"))]
+#[test]
+fn vtracer_exports_two_color_artwork() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        input: dir.path().join("sign.png"),
+        upscale: 1,
+        ..Config::default()
+    };
+    image::RgbImage::from_fn(32, 32, |x, _| {
+        if x < 16 {
+            image::Rgb([255, 0, 0])
+        } else {
+            image::Rgb([0, 0, 255])
+        }
+    })
+    .save(&config.input)
+    .unwrap();
+
+    let prepared = crate::preprocess::load_and_prepare(&config).unwrap();
+    let svg = vtracer_svg(&prepared, &config).unwrap();
+    assert!(svg.contains("<svg"));
+    assert!(svg.matches("<path").count() >= 2);
+}

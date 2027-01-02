@@ -139,7 +139,7 @@ configuration and should be checked after import.
 
 The default tracer is a shared-boundary pixel tracer so neighbouring regions
 reuse identical coordinates. The optional `vtracer-backend` feature pins
-VTracer `1.0.0-alpha.4` and exposes a cutout SVG adapter, while
+VTracer `1.1.0` and exposes a cutout SVG adapter, while
 `lib3mf-backend` keeps the pure Rust lib3mf parser available for round-trip
 validation in embedding applications. The normal writer is deliberately
 self-contained so the CLI has stable output across lib3mf API revisions.
